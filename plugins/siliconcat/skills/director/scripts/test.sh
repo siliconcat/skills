@@ -407,6 +407,19 @@ echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo .
 echo brief | hcw "$H/proj/home" b norole sonnet medium 2>/dev/null || true; [[ $(wc -l < "$H/proj/home/director/workers.tsv" | tr -d " ") == 2 ]] || fail "a refused worker was recorded"
 echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo ../missing ib infra-builder sonnet medium 2>/dev/null && fail "hc-worker --repo ran in a missing folder"
 echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo "$H/other" ib builder sonnet medium 2>/dev/null && fail "hc-worker --repo ran in an untrusted folder"
+# Worker mode from DIRECTOR.md: applied unless the director passes a mode; bypassPermissions is refused
+mkdir -p "$H/proj/home/.claude/agents"; touch "$H/proj/home/.claude/agents/builder.md"
+echo brief | hcw "$H/proj/home" wm1 builder sonnet medium || fail "hc-worker failed with no Worker mode line"
+grep -q -- '--permission-mode' "$H/args" && fail "hc-worker passed a mode with no Worker mode line"
+printf '## Standing approvals\n- Worker mode: auto (2026-12-01)\n' > "$H/proj/home/DIRECTOR.md"
+echo brief | hcw "$H/proj/home" wm2 builder sonnet medium || fail "hc-worker failed with Worker mode: auto"
+[[ $(grep -A1 -x -- '--permission-mode' "$H/args" | tail -1) == auto ]] || fail "Worker mode: auto not passed: $(cat "$H/args")"
+echo brief | hcw "$H/proj/home" wm3 builder sonnet medium -- --permission-mode acceptEdits || fail "hc-worker failed with an explicit mode"
+[[ $(grep -c -x -- '--permission-mode' "$H/args") == 1 && $(grep -A1 -x -- '--permission-mode' "$H/args" | tail -1) == acceptEdits ]] || fail "explicit mode did not win: $(cat "$H/args")"
+printf -- '- Worker mode: bypassPermissions\n' > "$H/proj/home/DIRECTOR.md"; rm -f "$H/args"
+echo brief | hcw "$H/proj/home" wm4 builder sonnet medium 2>/dev/null && fail "hc-worker took Worker mode: bypassPermissions from the file"
+[[ ! -e $H/args ]] || fail "hc ran for a refused bypassPermissions mode"
+rm "$H/proj/home/DIRECTOR.md"
 unset HC_TERMINAL_ID
 # herdr server backend: a tab of its own, a named agent, the brief as a prompt, the pane id in workers.tsv
 printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; esac\n' "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
