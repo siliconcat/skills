@@ -4,7 +4,7 @@ Read this when a project has no `DIRECTOR.md` or no roles, when `req lint` repor
 
 ## Bootstrap a project
 
-1. Ask the user, in one round: the mission (goal, how we know it worked), the constraints (cost, risk, what must not break), what needs their yes every time, and which repos and environments are in scope.
+1. Ask the user, in one round: the mission (goal, how we know it worked), the constraints (cost, risk, what must not break), what needs their yes every time, which repos and environments are in scope, and which permission mode workers start in (recommend `auto` where available; `acceptEdits` and `default` are the other choices, never `bypassPermissions`).
 2. Look at the project just enough to propose roles: three to six, each with a clear responsibility, read-only unless it builds, a default model and an emoji. Include the default roles below that fit. For each hard rule a tool can enforce (prod, deletion, money, secrets such as `.env`), propose a deny rule or a `PreToolUse` hook with `onFailure: "block"` in `.claude/settings.local.json` along with the roles: subagents inherit the director's permission rules and mode (a director in bypass mode gives every worker bypass), and prose is only a request.
 3. After the user says yes, write the role files, the accepted settings and `DIRECTOR.md` from the templates below, run `req init`, then greet as in `SKILL.md` section 1.
 
@@ -84,6 +84,7 @@ Under 100 lines:
 <gates and their triggers; what always needs the user's explicit yes>
 
 ## Standing approvals
+- Worker mode: <auto, acceptEdits or default> (<date given>)
 - <what the director may do without asking> — scope: ... — until: <date or "the user revokes it"> (<date given>)
 
 ## Missions

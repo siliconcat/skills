@@ -24,7 +24,7 @@ A job in another repo may have a better role there than any of yours: list that 
 A worker that stops at a prompt waits for the user, and only the user may answer a trust, permission or approval prompt. Prevent them:
 
 - **Folder trust.** `hc-worker` refuses (exit 2) a folder Claude Code has not trusted, or a parent of one. Ask the user to open Claude in that folder once and trust it, or spawn a subagent there.
-- **Permission mode.** A worker starts in the default mode of the user's settings. When this session runs in a different mode, pass it on: `-- --permission-mode <mode>`. Never a looser one than yours, and never `bypassPermissions` unless the user says so for that worker.
+- **Permission mode.** The home project's `DIRECTOR.md` (also with `--repo`) holds the user's choice in a `Worker mode: <mode>` line (standing approvals), and `hc-worker` passes it as `--permission-mode`; an explicit `-- --permission-mode <mode>` after the role arguments wins. With no line, a worker starts in the default mode of the user's settings, so ask the user once (`SKILL.md` section 1; `req lint` warns). Never `bypassPermissions` unless the user says so for that worker: `hc-worker` refuses it from the file, and a `Worker mode` line with no valid mode.
 - **Role files.** They are excluded from git, so a worktree doesn't have them: always spawn from the project root, and builders make their own worktree, as the role template says (`isolation: worktree` applies only to subagents).
 - **Other startup prompts.** A new MCP server in the project's `.mcp.json` asks for approval the first time Claude starts there. Workers start where the user already runs Claude, so expect it only after `.mcp.json` changes.
 

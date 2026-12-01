@@ -407,6 +407,50 @@ echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo .
 echo brief | hcw "$H/proj/home" b norole sonnet medium 2>/dev/null || true; [[ $(wc -l < "$H/proj/home/director/workers.tsv" | tr -d " ") == 2 ]] || fail "a refused worker was recorded"
 echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo ../missing ib infra-builder sonnet medium 2>/dev/null && fail "hc-worker --repo ran in a missing folder"
 echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo "$H/other" ib builder sonnet medium 2>/dev/null && fail "hc-worker --repo ran in an untrusted folder"
+# Worker mode from DIRECTOR.md: applied unless the director passes a mode; bypassPermissions is refused
+mkdir -p "$H/proj/home/.claude/agents"; touch "$H/proj/home/.claude/agents/builder.md"
+echo brief | hcw "$H/proj/home" wm1 builder sonnet medium || fail "hc-worker failed with no Worker mode line"
+grep -q -- '--permission-mode' "$H/args" && fail "hc-worker passed a mode with no Worker mode line"
+printf '## Standing approvals\n- Worker mode: auto (2026-12-01)\n' > "$H/proj/home/DIRECTOR.md"
+echo brief | hcw "$H/proj/home" wm2 builder sonnet medium || fail "hc-worker failed with Worker mode: auto"
+[[ $(grep -A1 -x -- '--permission-mode' "$H/args" | tail -1) == auto ]] || fail "Worker mode: auto not passed: $(cat "$H/args")"
+echo brief | hcw "$H/proj/home" wm3 builder sonnet medium -- --permission-mode acceptEdits || fail "hc-worker failed with an explicit mode"
+[[ $(grep -c -x -- '--permission-mode' "$H/args") == 1 && $(grep -A1 -x -- '--permission-mode' "$H/args" | tail -1) == acceptEdits ]] || fail "explicit mode did not win: $(cat "$H/args")"
+printf -- '- Worker mode: bypassPermissions\n' > "$H/proj/home/DIRECTOR.md"; rm -f "$H/args"
+echo brief | hcw "$H/proj/home" wm4 builder sonnet medium 2>/dev/null && fail "hc-worker took Worker mode: bypassPermissions from the file"
+[[ ! -e $H/args ]] || fail "hc ran for a refused bypassPermissions mode"
+echo brief | hcw "$H/proj/home" wm5 builder sonnet medium -- --permission-mode acceptEdits || fail "an explicit mode did not override a bypassPermissions line"
+[[ $(grep -A1 -x -- '--permission-mode' "$H/args" | tail -1) == acceptEdits ]] || fail "explicit mode lost: $(cat "$H/args")"
+echo brief | hcw "$H/proj/home" wm6 builder sonnet medium -- --permission-mode=plan || fail "hc-worker refused --permission-mode=plan"
+[[ $(grep -c -- 'permission-mode' "$H/args") == 1 ]] || fail "--permission-mode=plan was doubled: $(cat "$H/args")"
+for v in '* Worker mode: acceptEdits' '1. worker mode: acceptEdits' '- **Worker mode:** acceptEdits' '- Worker mode: `acceptEdits`'; do
+  printf '%s\n' "$v" > "$H/proj/home/DIRECTOR.md"
+  echo brief | hcw "$H/proj/home" wm7 builder sonnet medium || fail "hc-worker failed on: $v"
+  [[ $(grep -A1 -x -- '--permission-mode' "$H/args" | tail -1) == acceptEdits ]] || fail "mode not read from: $v"
+done
+for v in '- Worker mode: yolo' '- Worker mode: Auto' '- Worker mode: <auto, acceptEdits or default> (<date given>)'; do
+  printf '%s\n' "$v" > "$H/proj/home/DIRECTOR.md"; rm -f "$H/args"
+  echo brief | hcw "$H/proj/home" wm8 builder sonnet medium 2>/dev/null && fail "hc-worker took: $v"
+  [[ ! -e $H/args ]] || fail "hc ran for: $v"
+done
+# prose is not a setting: no colon after "worker mode", or the key in mid-line, passes no mode and is not refused
+for v in 'Worker modes are discussed in bootstrap.md' '- Worker mode changes need the user: never bypassPermissions' 'Worker mode is auto' '- Worker mode - auto' \
+         '- Approved: Worker mode: auto' '> Worker mode: auto' '- The worker mode is auto' '- Workers in worker mode auto'; do
+  printf '%s\n' "$v" > "$H/proj/home/DIRECTOR.md"; rm -f "$H/args"
+  echo brief | hcw "$H/proj/home" wm11 builder sonnet medium || fail "hc-worker refused prose: $v"
+  grep -q -- '--permission-mode' "$H/args" && fail "hc-worker took a mode from prose: $v"
+done
+# --repo reads the home project's DIRECTOR.md, not the other repo's
+printf -- '- Worker mode: plan\n' > "$H/proj/home/DIRECTOR.md"; printf -- '- Worker mode: auto\n' > "$H/proj/nerea/DIRECTOR.md"
+echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo ../nerea wm9 infra-builder sonnet medium || fail "hc-worker --repo with a Worker mode failed"
+[[ $(grep -A1 -x -- '--permission-mode' "$H/args" | tail -1) == plan ]] || fail "--repo did not use the home DIRECTOR.md: $(cat "$H/args")"
+rm "$H/proj/nerea/DIRECTOR.md"
+# bash 3.2 (macOS /bin/bash) treats an empty array as unset under set -u
+if [[ -x /bin/bash && $BASH != /bin/bash ]]; then
+  rm "$H/proj/home/DIRECTOR.md"
+  (cd "$H/proj/home" && echo brief | PATH=$H/bin:$PATH CLAUDE_CONFIG_DIR=$H/cfg /bin/bash "$HERE/hc-worker" wm10 builder sonnet medium) || fail "hc-worker fails under /bin/bash with no mode"
+fi
+rm -f "$H/proj/home/DIRECTOR.md"
 unset HC_TERMINAL_ID
 # herdr server backend: a tab of its own, a named agent, the brief as a prompt, the pane id in workers.tsv
 printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; esac\n' "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
