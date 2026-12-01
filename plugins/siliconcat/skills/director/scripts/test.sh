@@ -433,6 +433,13 @@ for v in '- Worker mode: yolo' '- Worker mode: Auto' '- Worker mode: <auto, acce
   echo brief | hcw "$H/proj/home" wm8 builder sonnet medium 2>/dev/null && fail "hc-worker took: $v"
   [[ ! -e $H/args ]] || fail "hc ran for: $v"
 done
+# prose is not a setting: no colon after "worker mode", or the key in mid-line, passes no mode and is not refused
+for v in 'Worker modes are discussed in bootstrap.md' '- Worker mode changes need the user: never bypassPermissions' 'Worker mode is auto' '- Worker mode - auto' \
+         '- Approved: Worker mode: auto' '> Worker mode: auto' '- The worker mode is auto' '- Workers in worker mode auto'; do
+  printf '%s\n' "$v" > "$H/proj/home/DIRECTOR.md"; rm -f "$H/args"
+  echo brief | hcw "$H/proj/home" wm11 builder sonnet medium || fail "hc-worker refused prose: $v"
+  grep -q -- '--permission-mode' "$H/args" && fail "hc-worker took a mode from prose: $v"
+done
 # --repo reads the home project's DIRECTOR.md, not the other repo's
 printf -- '- Worker mode: plan\n' > "$H/proj/home/DIRECTOR.md"; printf -- '- Worker mode: auto\n' > "$H/proj/nerea/DIRECTOR.md"
 echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo ../nerea wm9 infra-builder sonnet medium || fail "hc-worker --repo with a Worker mode failed"

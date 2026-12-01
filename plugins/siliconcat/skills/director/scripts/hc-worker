@@ -61,7 +61,7 @@ sid=$(uuidgen | tr 'A-Z' 'a-z')
 mode_args=() explicit=0
 for a in "$@"; do [[ $a == --permission-mode || $a == --permission-mode=* ]] && explicit=1; done
 if [[ $explicit == 0 && -f $home/DIRECTOR.md ]]; then
-  # Any list marker, bold or backticks; a line that names Worker mode but no valid mode is refused, never ignored.
+  # A setting line is: optional list marker, optional bold, `worker mode`, a colon (scripts/req lint uses the same pattern). Prose without the colon is ignored; a setting with no valid mode is refused.
   while IFS= read -r line; do
     mode=$(sed -E 's/^[^:]*:[*[:space:]`]*([^[:space:]`*]*).*/\1/' <<< "$line")
     case $mode in
@@ -69,7 +69,7 @@ if [[ $explicit == 0 && -f $home/DIRECTOR.md ]]; then
       auto|acceptEdits|default|manual|dontAsk|plan) [[ ${#mode_args[@]} -gt 0 ]] || mode_args=(--permission-mode "$mode") ;;
       *) refuse "no valid Worker mode in $home/DIRECTOR.md line \"$line\": use auto, acceptEdits, default, manual, dontAsk or plan" ;;
     esac
-  done < <(grep -iE '^[[:space:]]*([-*+]|[0-9]+[.)])?[[:space:]]*[*]*worker mode' "$home/DIRECTOR.md" || true)
+  done < <(grep -iE '^[[:space:]]*([-*+]|[0-9]+[.)])?[[:space:]]*([*][*])?worker mode([*][*])?[[:space:]]*:' "$home/DIRECTOR.md" || true)
 fi
 claude_args=(--agent "$role" --model "$model" --effort "$effort" --session-id "$sid" ${mode_args[@]+"${mode_args[@]}"} "$@")
 if [[ $backend == hc ]]; then
