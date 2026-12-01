@@ -3,7 +3,7 @@
 #   hc-worker [--repo <dir>] <name> <role> <model> <effort> [-- <claude args>...]
 # The backend is hc when HC_TERMINAL_ID is set, herdr when HERDR_ENV=1 and HERDR_PANE_ID are set; else it refuses.
 # The brief comes on stdin. --repo starts the worker in another repo, with that repo's own role,
-# CLAUDE.md and settings. It starts the worker in the mode of the `Worker mode:` line of DIRECTOR.md, if any. It refuses, with exit 2, anything that would leave the worker waiting
+# CLAUDE.md and settings. It starts the worker in the mode of the `Worker mode:` line of the home project's DIRECTOR.md, if any. It refuses, with exit 2, anything that would leave the worker waiting
 # at a prompt only the user can answer, so the director spawns a subagent or asks the user instead.
 # Each worker is appended to director/workers.tsv in the home project, tab-separated: time (UTC), name,
 # role, cwd, worker session id, terminal (hc terminal id, or herdr pane id), director session id (director-retro reads it).
@@ -57,15 +57,21 @@ brief=$(cat)
   refuse "with --repo, the brief must name the report as an absolute path under $home/director/reports/"
 # The worker's session id is chosen here, so director-retro can find its transcript later, in any project folder.
 sid=$(uuidgen | tr 'A-Z' 'a-z')
-# Worker mode: the project's DIRECTOR.md names the permission mode workers start in; an explicit --permission-mode after -- wins.
-mode=$(sed -n 's/^[[:space:]-]*Worker mode:[[:space:]]*\([A-Za-z]*\).*/\1/p' "$home/DIRECTOR.md" 2>/dev/null | head -1 || true)
-[[ $mode != bypassPermissions ]] || refuse "DIRECTOR.md sets Worker mode: bypassPermissions; only the user may allow that, per worker, with -- --permission-mode bypassPermissions"
-mode_args=()
-if [[ -n $mode ]]; then
-  explicit=0; for a in "$@"; do [[ $a == --permission-mode || $a == --permission-mode=* ]] && explicit=1; done
-  [[ $explicit == 1 ]] || mode_args=(--permission-mode "$mode")
+# Worker mode: the home project's DIRECTOR.md names the permission mode workers start in. A --permission-mode after -- wins and the file is not read.
+mode_args=() explicit=0
+for a in "$@"; do [[ $a == --permission-mode || $a == --permission-mode=* ]] && explicit=1; done
+if [[ $explicit == 0 && -f $home/DIRECTOR.md ]]; then
+  # Any list marker, bold or backticks; a line that names Worker mode but no valid mode is refused, never ignored.
+  while IFS= read -r line; do
+    mode=$(sed -E 's/^[^:]*:[*[:space:]`]*([^[:space:]`*]*).*/\1/' <<< "$line")
+    case $mode in
+      bypassPermissions) refuse "DIRECTOR.md sets Worker mode: bypassPermissions; only the user may allow that, per worker, with -- --permission-mode bypassPermissions. Remove the line from $home/DIRECTOR.md" ;;
+      auto|acceptEdits|default|manual|dontAsk|plan) [[ ${#mode_args[@]} -gt 0 ]] || mode_args=(--permission-mode "$mode") ;;
+      *) refuse "no valid Worker mode in $home/DIRECTOR.md line \"$line\": use auto, acceptEdits, default, manual, dontAsk or plan" ;;
+    esac
+  done < <(grep -iE '^[[:space:]]*([-*+]|[0-9]+[.)])?[[:space:]]*[*]*worker mode' "$home/DIRECTOR.md" || true)
 fi
-claude_args=(--agent "$role" --model "$model" --effort "$effort" --session-id "$sid" "${mode_args[@]}" "$@")
+claude_args=(--agent "$role" --model "$model" --effort "$effort" --session-id "$sid" ${mode_args[@]+"${mode_args[@]}"} "$@")
 if [[ $backend == hc ]]; then
   # hc starts the command outside the user's shell profile, so without this the worker lands on the default Claude profile.
   launch=(claude); [[ -n ${CLAUDE_CONFIG_DIR:-} ]] && launch=(env "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" claude)

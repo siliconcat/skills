@@ -413,6 +413,7 @@ cmd_lint() {
     local n; n=$(wc -l < "$ledger" | tr -d ' ')
     [[ $n -le 100 ]] || w "DIRECTOR.md is $n lines (budget 100): prune or migrate"
     grep -qE '^## (In flight|Findings|Backlog)' "$ledger" && w "DIRECTOR.md has old-style ledger sections: migrate"
+    grep -qiE 'worker mode:' "$ledger" || w "DIRECTOR.md has no Worker mode line: ask the user which permission mode workers start in"
   else
     w "no DIRECTOR.md at $ROOT"
   fi
