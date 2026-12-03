@@ -3,7 +3,8 @@
 #   hc-worker [--repo <dir>] <name> <role> <model> <effort> [-- <claude args>...]
 # The backend is hc when HC_TERMINAL_ID is set, herdr when HERDR_ENV=1 and HERDR_PANE_ID are set; else it refuses.
 # The brief comes on stdin. --repo starts the worker in another repo, with that repo's own role,
-# CLAUDE.md and settings. It starts the worker in the mode of the `Worker mode:` line of the home project's DIRECTOR.md, if any. It refuses, with exit 2, anything that would leave the worker waiting
+# CLAUDE.md and settings. It starts the worker in the mode of the `Worker mode:` line of the home project's DIRECTOR.md, if any,
+# and with the environment changes printed by the command its `Worker env:` line names, if any. It refuses, with exit 2, anything that would leave the worker waiting
 # at a prompt only the user can answer, so the director spawns a subagent or asks the user instead.
 # Each worker is appended to director/workers.tsv in the home project, tab-separated: time (UTC), name,
 # role, cwd, worker session id, terminal (hc terminal id, or herdr pane id), director session id (director-retro reads it).
@@ -71,15 +72,47 @@ if [[ $explicit == 0 && -f $home/DIRECTOR.md ]]; then
     esac
   done < <(grep -iE '^[[:space:]]*([-*+]|[0-9]+[.)])?[[:space:]]*([*][*])?worker mode([*][*])?[[:space:]]*:' "$home/DIRECTOR.md" || true)
 fi
+# Worker env: the home DIRECTOR.md's `Worker env: <command>` line (path relative to the home project, or absolute) names a
+# command run with the role from the project root. It prints KEY=VALUE (set) and -KEY (unset) lines for the worker.
+# Any non-zero exit refuses: 2 on purpose, else a failure. Same line pattern as Worker mode.
+env_set=() env_unset=() we=""
+if [[ -f $home/DIRECTOR.md ]]; then
+  weline=$(grep -iE '^[[:space:]]*([-*+]|[0-9]+[.)])?[[:space:]]*([*][*])?worker env([*][*])?[[:space:]]*:' "$home/DIRECTOR.md" | head -1 || true)
+  if [[ -n $weline ]]; then
+    we=$(sed -E 's/^[^:]*:[*[:space:]`]*([^[:space:]`*]*).*/\1/' <<< "$weline")
+    [[ -n $we ]] || refuse "no command in $home/DIRECTOR.md line \"$weline\""
+    [[ $we == /* ]] || we=$home/$we
+  fi
+fi
+if [[ -n $we ]]; then
+  [[ -f $we && -x $we ]] || refuse "the Worker env command $we is missing or not executable"
+  weerr=$(mktemp); werc=0
+  weout=$(cd "$home" && "$we" "$role" 2>"$weerr") || werc=$?
+  wemsg=$(cat "$weerr"); rm -f "$weerr"
+  [[ $werc == 0 ]] || refuse "worker-env refused the $role role (exit $werc): ${wemsg:-no message}"
+  while IFS= read -r line; do
+    if [[ $line =~ ^-([A-Za-z_][A-Za-z0-9_]*)$ ]]; then env_unset+=("${BASH_REMATCH[1]}")
+    elif [[ $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then env_set+=("$line")
+    elif [[ -n $line ]]; then refuse "worker-env printed a line that is neither KEY=VALUE nor -KEY: $line"
+    fi
+  done <<< "$weout"
+fi
 claude_args=(--agent "$role" --model "$model" --effort "$effort" --session-id "$sid" ${mode_args[@]+"${mode_args[@]}"} "$@")
 if [[ $backend == hc ]]; then
   # hc starts the command outside the user's shell profile, so without this the worker lands on the default Claude profile.
-  launch=(claude); [[ -n ${CLAUDE_CONFIG_DIR:-} ]] && launch=(env "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" claude)
+  launch=(claude); [[ -n ${CLAUDE_CONFIG_DIR:-} ]] && launch=("CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" claude)
+  launch=(${env_set[@]+"${env_set[@]}"} "${launch[@]}")
+  for k in ${env_unset[@]+"${env_unset[@]}"}; do launch=(-u "$k" "${launch[@]}"); done
+  [[ ${launch[0]} == claude ]] || launch=(env "${launch[@]}")
   out=$(hc run --bg --name "$name" --label "director.role=$role" "${launch[@]}" "${claude_args[@]}" "$brief") || { printf '%s\n' "$out" >&2; exit 1; }
   term=$(jq -r '.address // empty' <<< "$out" 2>/dev/null || true)
 else
   # A tab of its own beside the director's, so many workers never squeeze the director's pane; no focus steal.
-  tab=$(herdr tab create ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} --label "$name" --cwd "$PWD" --no-focus) || exit 1
+  # herdr can only set variables, so an unset becomes an empty value.
+  tab_env=()
+  for k in ${env_unset[@]+"${env_unset[@]}"}; do tab_env+=(--env "$k="); done
+  for kv in ${env_set[@]+"${env_set[@]}"}; do tab_env+=(--env "$kv"); done
+  tab=$(herdr tab create ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} ${tab_env[@]+"${tab_env[@]}"} --label "$name" --cwd "$PWD" --no-focus) || exit 1
   term=$(jq -r '.result.root_pane.pane_id' <<< "$tab")
   # agent start names the agent for agent wait and read; the brief goes in as a prompt, since a shell line has a length limit.
   { herdr agent start "$name" --kind claude --pane "$term" -- "${claude_args[@]}" >/dev/null &&

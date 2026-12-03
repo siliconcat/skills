@@ -555,6 +555,48 @@ if [[ -x /bin/bash && $BASH != /bin/bash ]]; then
   (cd "$H/proj/home" && echo brief | PATH=$H/bin:$PATH CLAUDE_CONFIG_DIR=$H/cfg /bin/bash "$HERE/hc-worker" wm10 builder sonnet medium) || fail "hc-worker fails under /bin/bash with no mode"
 fi
 rm -f "$H/proj/home/DIRECTOR.md"
+# Worker env: a DIRECTOR.md line names a command that sets and unsets the worker's environment per role, or refuses it
+WE=$H/proj/home/tools/wenv; mkdir -p "${WE%/*}"
+for r in analyst auditor verifier tracker; do touch "$H/proj/home/.claude/agents/$r.md"; done
+cat > "$WE" <<EOF
+#!/bin/sh
+pwd -P > "$H/we-cwd"; echo "\$1" > "$H/we-role"
+case "\$1" in
+  analyst) printf 'FOO=bar baz\n-SECRET_X\n\nPIN=1\n' ;;
+  auditor) echo "no login: ask the user" >&2; exit 2 ;;
+  verifier) exit 3 ;;
+  tracker) echo 'not a pair' ;;
+esac
+EOF
+chmod +x "$WE"; rm -f "$H/we-role"
+echo brief | hcw "$H/proj/home" we0 analyst sonnet medium || fail "hc-worker failed with no Worker env line"
+[[ ! -e $H/we-role ]] || fail "hc-worker ran a Worker env command with no line"
+grep -qx -- '-u' "$H/args" && fail "hc-worker unset a variable with no Worker env line: $(cat "$H/args")"
+for v in '- Worker env: tools/missing' '- Worker env:' "- Worker env: $H/proj/home/.claude/agents/analyst.md"; do
+  printf '%s\n' "$v" > "$H/proj/home/DIRECTOR.md"; rm -f "$H/args"
+  err=$(echo brief | hcw "$H/proj/home" we1 analyst sonnet medium 2>&1) && fail "hc-worker ran with: $v"
+  [[ $err == *"missing or not executable"* || $err == *"no command"* ]] || fail "unclear refusal for $v: $err"
+  [[ ! -e $H/args ]] || fail "hc ran with: $v"
+done
+printf -- '- Worker mode: auto\n- **Worker env:** `tools/wenv` (2026-12-03)\n' > "$H/proj/home/DIRECTOR.md"
+echo brief | hcw "$H/proj/home" we2 analyst sonnet medium || fail "hc-worker refused an analyst whose Worker env succeeded"
+[[ $(cat "$H/we-role") == analyst && $(cat "$H/we-cwd") == "$HOMEP" ]] || fail "Worker env ran with $(cat "$H/we-role") in $(cat "$H/we-cwd")"
+launch=(); while IFS= read -r a; do [[ $a == claude ]] && break; [[ $a == env || ${#launch[@]} -gt 0 ]] && launch+=("$a"); done < "$H/args"
+wenv=$(FOO=old SECRET_X=s "${launch[@]}" /usr/bin/env)
+grep -q '^SECRET_X=' <<< "$wenv" && fail "Worker env's -SECRET_X was not unset"
+grep -qx 'FOO=bar baz' <<< "$wenv" && grep -qx 'PIN=1' <<< "$wenv" && grep -qxF "CLAUDE_CONFIG_DIR=$H/cfg" <<< "$wenv" || fail "worker env: $(grep -E '^(FOO|PIN|CLAUDE_CONFIG_DIR)=' <<< "$wenv")"
+printf -- '- Worker env: %s\n' "$WE" > "$H/proj/home/DIRECTOR.md"
+echo brief | hcw "$H/proj/home" we2b analyst sonnet medium || fail "hc-worker refused an absolute Worker env path"
+rm -f "$H/args"; err=$(echo brief | hcw "$H/proj/home" we3 auditor sonnet medium 2>&1) && fail "hc-worker ran a role Worker env refused with exit 2"
+[[ $err == *"no login: ask the user"* ]] || fail "Worker env's message not passed on: $err"
+rc=0; echo brief | hcw "$H/proj/home" we4 verifier sonnet medium 2>/dev/null || rc=$?; [[ $rc == 2 ]] || fail "a crashing Worker env did not refuse with exit 2"
+echo brief | hcw "$H/proj/home" we5 tracker sonnet medium 2>/dev/null && fail "hc-worker took a Worker env line that is not KEY=VALUE or -KEY"
+[[ ! -e $H/args ]] || fail "hc ran for a role Worker env refused"
+echo brief | hcw "$H/proj/home" we6 builder sonnet medium || fail "hc-worker refused a role Worker env prints nothing for"
+[[ $(grep -c -x -e '-u' -e 'FOO=bar baz' "$H/args") == 0 ]] || fail "builder got another role's environment: $(cat "$H/args")"
+echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo ../nerea we7 infra-builder sonnet medium || fail "hc-worker --repo with a Worker env failed"
+[[ $(cat "$H/we-role") == infra-builder && $(cat "$H/we-cwd") == "$HOMEP" ]] || fail "--repo did not run the home Worker env from home: $(cat "$H/we-cwd")"
+rm "$H/proj/home/DIRECTOR.md"
 unset HC_TERMINAL_ID
 # herdr server backend: a tab of its own, a named agent, the brief as a prompt, the pane id in workers.tsv
 printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; esac\n' "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
@@ -574,6 +616,17 @@ IFS=$'\t' read -r w_t w_name w_role w_cwd w_sid w_term w_dir < "$H/proj/home/dir
 grep -qxF -- "$w_sid" "$H/herdr.log" || fail "herdr worker started with another session id than workers.tsv"
 echo brief | HC_TERMINAL_ID=t1 hsw "$H/proj/sub" builder-y builder sonnet medium || fail "hc-worker with both set"
 [[ -e $H/args ]] || fail "hc-worker did not pick hc when HC_TERMINAL_ID is set"
+# Worker env on herdr: sets become --env KEY=VALUE, unsets an empty value; a refusal calls no herdr
+printf -- '- Worker env: tools/wenv\n' > "$H/proj/home/DIRECTOR.md"; rm -f "$H/herdr.log"
+echo brief | hsw "$H/proj/home" we8 analyst sonnet medium || fail "hc-worker herdr refused an analyst whose Worker env succeeded"
+tabline=$(awk '/^--$/{n++} n==1' "$H/herdr.log" | tr '\n' '|')
+for want in '|tab|create|' '|--env|SECRET_X=|' '|--env|FOO=bar baz|' '|--env|PIN=1|'; do
+  [[ $tabline == *"$want"* ]] || fail "herdr tab create lacks $want: $tabline"
+done
+rm -f "$H/herdr.log"; echo brief | hsw "$H/proj/home" we9 auditor sonnet medium 2>/dev/null && fail "hc-worker herdr ran a refused role"
+[[ ! -e $H/herdr.log ]] || fail "herdr was called for a role Worker env refused"
+echo brief | hsw "$H/proj/home" we10 verifier sonnet medium 2>/dev/null && fail "hc-worker herdr ran with a crashing Worker env"
+rm "$H/proj/home/DIRECTOR.md"
 
 # director-retro, on a synthetic config dir: a director session with a subagent and a Herdr worker in another project folder
 cd "$T"; RR=$T/retro-home; CFG=$T/cfg; mkdir -p "$RR/director/requests/open" "$RR/director/requests/closed" "$RR/director/reports"
