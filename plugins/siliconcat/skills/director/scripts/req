@@ -35,6 +35,7 @@ req open                          one line per open request: mine, other:<sessio
                                   the owner's state: live (transcript written in the last hour), idle <age> (silent, or
                                   silent over a day but its terminal still runs Claude Code), gone <age> (silent over a
                                   day: the request is orphaned), - when unowned; then [terminal label] when recorded
+req here                          record this session's Herdr terminal and label on every open request it owns
 req show ID                       print a request
 req check [ID...]                 live state of the receipts of open (or given) requests
 req lint                          ledger size, role model, tools and emoji, git exclusion, stale requests
@@ -444,6 +445,19 @@ cmd_open() {
   [[ $found == 1 ]] || echo "no open requests"
 }
 
+# record where this session works on all its open requests, including ones made before terminals were recorded
+cmd_here() {
+  [[ -n ${CLAUDE_CODE_SESSION_ID:-} ]] || die "CLAUDE_CODE_SESSION_ID is unset: this session owns no requests"
+  [[ -n $(my_workspace) ]] || { echo "not in a Herdr terminal: nothing recorded"; return; }
+  local f n=0
+  lock
+  for f in "$REQ"/open/R-*.md; do
+    [[ -f $f && $(get_front "$f" owner) == "$CLAUDE_CODE_SESSION_ID" ]] || continue
+    record_workspace "$f"; echo "$(basename "$f" .md) $(where_of "$f")"; n=$((n + 1))
+  done
+  echo "recorded the terminal on $n open requests"
+}
+
 cmd_show() { cat "$(path_of "${1:?id}")"; }
 
 receipt_state() {
@@ -555,6 +569,7 @@ case $cmd in
   stats) cmd_stats ;;
   prune) cmd_prune ;;
   open) cmd_open ;;
+  here) cmd_here ;;
   show) cmd_show "$@" ;;
   check) cmd_check "$@" ;;
   lint) cmd_lint ;;

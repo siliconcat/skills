@@ -249,7 +249,15 @@ CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req adopt "$hid" 2>/dev/nul
 CLAUDE_CODE_SESSION_ID=sess-other req receipt "$nid" https://example.com/x > /dev/null; has "$nf" 'terminal: t7'
 CLAUDE_CODE_SESSION_ID=sess-viewer req receipt "$nid" https://example.com/y > /dev/null
 grep -q '^terminal:\|^where:' "$nf" && fail "the owner's write outside Herdr kept the old terminal"
-for x in "$hid" "$nid" "$did"; do req status "$x" dropped --force "test" > /dev/null; done
+# req here: records the terminal on this session's open requests, old ones too; never on another session's
+ha=$(echo "here 1" | CLAUDE_CODE_SESSION_ID=sess-here req new); hb=$(echo "here 2" | CLAUDE_CODE_SESSION_ID=sess-else req new)
+out=$(CLAUDE_CODE_SESSION_ID=sess-here req here); grep -q "not in a Herdr terminal" <<< "$out" || fail "req here outside Herdr: $out"
+grep -q '^terminal:' "director/requests/open/$ha.md" && fail "req here recorded a terminal outside Herdr"
+out=$(CLAUDE_CODE_SESSION_ID=sess-here HC_TERMINAL_ID=t7 PATH=$L/bin:$PATH req here)
+grep -qF "$ha [t7 Copilot / 1]" <<< "$out" && grep -q "on 1 open requests" <<< "$out" || fail "req here output: $out"
+has "director/requests/open/$ha.md" 'terminal: t7'; grep -q '^terminal:' "director/requests/open/$hb.md" && fail "req here touched another session's request"
+req here 2>/dev/null && fail "req here ran with no session id"
+for x in "$hid" "$nid" "$did" "$ha" "$hb"; do req status "$x" dropped --force "test" > /dev/null; done
 
 # report-check stop hook
 rc() { jq -n --arg m "$1" --arg c "$T" --argjson a "${2:-false}" '{last_assistant_message: $m, cwd: $c, stop_hook_active: $a}' | "$HERE/report-check"; }
