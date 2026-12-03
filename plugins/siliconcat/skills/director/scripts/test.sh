@@ -2,8 +2,9 @@
 # Self-test for req, director-audit, director-retro, the hooks and hc-worker, in a throwaway git repo.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-unset CLAUDE_CODE_SESSION_ID
+unset CLAUDE_CODE_SESSION_ID HC_TERMINAL_ID HERDR_ENV HERDR_PANE_ID  # the suite may itself run in a Herdr terminal
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
+export CLAUDE_CONFIG_DIR=$T/claude  # owner states read session transcripts from here, not the user's
 cd "$T"; git init -q .
 req() { "$HERE/req" "$@"; }
 fail() { echo "FAIL: $*"; exit 1; }
@@ -184,6 +185,88 @@ CLAUDE_CODE_SESSION_ID=sess-dddddddd-4 req adopt R-9999 2>/dev/null && fail "ado
 rid=$(echo "retro" | req new --retro --mission m9); has "director/requests/open/$rid.md" 'kind: retro'; has "director/requests/open/$rid.md" 'mission: m9'
 echo x | req new --bogus 2>/dev/null && fail "req new accepted an unknown flag"
 req status "$rid" dropped "test" > /dev/null
+
+# whether a request's owner is live, idle, ended or gone (orphaned), and where it runs, read from the running sessions
+L=$T/live; S=$CLAUDE_CONFIG_DIR/sessions; P=$CLAUDE_CONFIG_DIR/projects/-proj; mkdir -p "$L/bin" "$S" "$P"
+sleep 600 > /dev/null 2>&1 & P1=$!; sleep 600 > /dev/null 2>&1 & P2=$!
+pstart() { TZ=UTC LC_ALL=C ps -o lstart= -p "$1" | sed 's/ *$//'; }
+# a registry entry, as Claude Code writes it: pid, session id, status, statusUpdatedAt (ms, so many seconds ago), procStart
+reg() { printf '{"pid":%s,"sessionId":"%s","status":"%s","statusUpdatedAt":%s,"procStart":"%s","name":"x"}\n' "$1" "$2" "$3" "$(( ($(date +%s) - $4) * 1000 ))" "${5:-}" > "$S/$1.json"; }
+reg $$ sess-viewer busy 0
+reg "$P1" sess-busy busy 30 "$(pstart "$P1")"
+reg "$P2" sess-idle idle 18000 "$(pstart "$P2")"
+reg 99999 sess-dead idle 60   # pid not running
+printf '{"pid":%s,"sessionId":"sess-reused","status":"busy","statusUpdatedAt":1,"procStart":"Mon Jan  1 00:00:00 2001"}\n' "$P1" > "$S/x$P1.json"
+# a fake hc: t7 runs the idle session, t8 a shell
+cat > "$L/bin/hc" <<EOF
+#!/bin/sh
+case \$1 in
+  get) [ "\$2" = t7 ] && echo '{"address":"t7","pid":1,"foreground":{"pid":$P2},"labels":{"where":"Copilot / 1"}}' ;;
+  ls) echo '{"terminals":[{"address":"t7","agent":"claude-code","state":"live"},{"address":"t8","agent":"zsh","state":"live"}]}' ;;
+esac
+exit 0
+EOF
+chmod +x "$L/bin/hc"
+NOHC=$(tr : '\n' <<< "$PATH" | while IFS= read -r d; do [[ -x $d/hc ]] || printf '%s:' "$d"; done)
+iso() { perl -e 'my @t = gmtime(time - $ARGV[0]); printf "%04d-%02d-%02dT%02d:%02d:%02d.000Z", $t[5] + 1900, $t[4] + 1, @t[3, 2, 1, 0]' "$1"; }
+# a transcript whose newest entry is so many seconds old, then an older snapshot and a line with no timestamp written now, as open sessions do
+transcript() { printf '{"type":"user","timestamp":"%s"}\n{"type":"file-history-snapshot","snapshot":{"timestamp":"%s"}}\n{"type":"atis-latch"}\n' "$(iso "$2")" "$(iso 864000)" > "$P/$1.jsonl"; }
+st() { CLAUDE_CODE_SESSION_ID=sess-viewer PATH=${2:-$L/bin:$PATH} req open | grep "^$1 " || true; }
+mk() { echo "$2" | CLAUDE_CODE_SESSION_ID=$1 req new; }
+b=$(mk sess-busy busy); i=$(mk sess-idle idle); g=$(mk sess-gone gone); e=$(mk sess-ended ended); r=$(mk sess-reused reused); d=$(mk sess-dead dead)
+transcript sess-gone 259200; transcript sess-ended 7200; transcript sess-dead 600
+set_seen() { perl -pi -e "s/^seen: .*/seen: $2/; s/^date: .*/date: ${3:-2020-01-01}/" "director/requests/open/$1.md"; }
+set_seen "$r" 2020-01-01T00:00Z
+st "$b" | grep -qE "other:sess-bus +live +\[pid $P1 " || fail "a busy session is not live, with its pid: $(st "$b")"
+st "$i" | grep -qE 'idle 5h +\[t7 Copilot / 1\] idle$' || fail "an open, waiting session is not idle with the terminal its pid runs in: $(st "$i")"
+st "$i" "$NOHC" | grep -qE "idle 5h +\[pid $P2 " || fail "with hc absent, an idle session does not show its pid: $(st "$i" "$NOHC")"
+st "$g" | grep -qE 'gone 3d +gone$' || fail "a transcript rewritten now but silent 3 days is not gone: $(st "$g")"
+st "$e" | grep -q 'ended 2h ' || fail "a session with no process, active 2 h ago, is not ended: $(st "$e")"
+st "$d" | grep -q 'ended 10m ' || fail "a registry entry whose pid is not running counts as running: $(st "$d")"
+st "$r" | grep -q 'gone ' || fail "a reused pid counts as the owner's process: $(st "$r")"
+CLAUDE_CODE_SESSION_ID=sess-busy req open | grep "^$b " | grep -qE ' mine +live ' || fail "the owner's own request is not live"
+x=$(echo "nobody's" | req new); st "$x" | grep -qE ' unowned +-  ' || fail "an unowned request has no - for its state: $(st "$x")"; req status "$x" dropped "t" > /dev/null
+# the recorded terminal is shown, marked as past, once no process holds the session
+w=$(echo "was" | HC_TERMINAL_ID=t9 PATH=$L/bin:$PATH CLAUDE_CODE_SESSION_ID=sess-gone req new); wf=director/requests/open/$w.md
+has "$wf" 'terminal: t9'; grep -q '^where:' "$wf" && fail "a label was recorded for a terminal hc does not know"
+st "$w" | grep -qE 'gone 3d +\[was t9\] was$' || fail "the recorded terminal is not the fallback: $(st "$w")"
+# no transcript: the owner's last write (seen:) is the clock, and another session's write does not reset it
+n=$(mk sess-nofile nofile); set_seen "$n" "$(iso 259200 | cut -c1-16)Z"
+st "$n" | grep -q 'gone 3d ' || fail "no transcript, owner last wrote 3 days ago: not gone: $(st "$n")"
+CLAUDE_CODE_SESSION_ID=sess-other req receipt "$n" https://example.com/x > /dev/null
+st "$n" | grep -q 'gone 3d ' || fail "another session's write reset the owner's clock: $(st "$n")"
+perl -ni -e 'print unless /^seen:/' "director/requests/open/$n.md"; st "$n" | grep -qE 'gone [0-9]+d ' || fail "no seen: line, an old date: not gone"
+# without a readable registry, or one that doesn't list this session, the transcript decides alone
+mv "$S" "$S.off"; transcript sess-fresh 60; f=$(mk sess-fresh fresh)
+st "$e" | grep -q 'idle 2h ' || fail "with no registry, a session active 2 h ago is not idle: $(st "$e")"
+st "$f" | grep -q ' live ' || fail "with no registry, a session active a minute ago is not live: $(st "$f")"
+st "$g" | grep -q 'gone 3d ' || fail "with no registry, a silent session is not gone"
+mkdir "$S"; echo 'not json' > "$S/1.json"; st "$e" | grep -q 'idle 2h ' || fail "an unreadable registry was trusted: $(st "$e")"
+cp "$S.off/$P1.json" "$S/"; st "$e" | grep -q 'idle 2h ' || fail "a registry without this session was trusted: $(st "$e")"
+rm -rf "${S:?}"; mv "$S.off" "$S"
+# asks and lint surface orphaned requests; the band's columns stay as they were
+req ask "$g" "pick a name" > /dev/null; req ask "$i" "merge it?" --yes-no > /dev/null
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req asks)
+grep -qE "^$g	[0-9TZ:-]+	\[orphaned\] pick a name	open\$" <<< "$out" || fail "an orphaned request's ask is not marked: $out"
+grep -qE "^$i	[0-9TZ:-]+	merge it\?	yes-no\$" <<< "$out" || fail "an idle request's ask changed: $out"
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req lint) && fail "lint passed with an orphaned request"
+grep -qF "$g is orphaned: its owner session sess-gon has been silent 3d and it has 1 open asks" <<< "$out" || fail "lint: $out"
+grep -qE "($i|$e|$b) is orphaned" <<< "$out" && fail "lint called a request of a running or recently ended session orphaned: $out"
+# adopt takes an orphaned request without --force and refuses an ended or idle one; two adopters at once: one wins
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer req adopt "$g") || fail "adopt refused an orphaned request"
+grep -q "orphaned: owner gone 3d" <<< "$out" || fail "adopt output: $out"
+CLAUDE_CODE_SESSION_ID=sess-viewer req adopt "$e" 2>/dev/null && fail "adopt took an ended session's request without --force"
+CLAUDE_CODE_SESSION_ID=sess-viewer req adopt "$i" 2>/dev/null && fail "adopt took an idle session's request without --force"
+aps=(); for who in sess-a sess-b sess-c; do (CLAUDE_CODE_SESSION_ID=$who req adopt "$w" > "$L/adopt-$who" 2>&1 && echo 0 > "$L/rc-$who" || echo 1 > "$L/rc-$who") & aps+=("$!"); done; wait "${aps[@]}" || true
+[[ $(cat "$L"/rc-sess-* | grep -c '^0$') == 1 ]] || fail "concurrent adopts of one orphan: $(cat "$L"/adopt-sess-*)"
+# the owner's writes record its terminal and time; another session's write leaves them; outside Herdr the terminal is cleared
+CLAUDE_CODE_SESSION_ID=sess-viewer HC_TERMINAL_ID=t7 PATH=$L/bin:$PATH req receipt "$g" https://example.com/y > /dev/null
+has "director/requests/open/$g.md" 'terminal: t7'; has "director/requests/open/$g.md" 'where: Copilot / 1'; has "director/requests/open/$g.md" 'seen: '
+CLAUDE_CODE_SESSION_ID=sess-other req receipt "$g" https://example.com/z > /dev/null; has "director/requests/open/$g.md" 'terminal: t7'
+CLAUDE_CODE_SESSION_ID=sess-viewer req receipt "$g" https://example.com/w > /dev/null
+grep -q '^terminal:\|^where:' "director/requests/open/$g.md" && fail "the owner's write outside Herdr kept the old terminal"
+kill "$P1" "$P2" 2>/dev/null || true
+for x in "$b" "$i" "$g" "$e" "$r" "$d" "$w" "$n" "$f"; do req status "$x" dropped --force "test" > /dev/null; done
 
 # report-check stop hook
 rc() { jq -n --arg m "$1" --arg c "$T" --argjson a "${2:-false}" '{last_assistant_message: $m, cwd: $c, stop_hook_active: $a}' | "$HERE/report-check"; }

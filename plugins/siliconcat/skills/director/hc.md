@@ -45,4 +45,4 @@ If a worker is blocked anyway, hc types a line into this session (`<hc>t13 probe
 ## What else changes
 
 - **`director-audit`** reads this session's subagent transcripts, so it doesn't see Herdr workers: skip section 1 step 5 for them. `director-retro` does read them, through `director/workers.tsv`.
-- **Section 1 step 4**: a worker an open request lists as live is live if `hc ls` (server: `herdr agent list`, yours only) shows it, not `ListAgents`; only workers of requests this session owns are retired.
+- **Section 1 step 4**: a worker an open request lists as live is live if `hc ls` (server: `herdr agent list`, yours only) shows it, not `ListAgents`; only workers of requests this session owns are retired. `req open` shows the hc terminal each owner's process runs in (`[t25 Copilot / 1]`; labels repeat, the id doesn't): `hc attach` it to see that director. On the server, panes are not matched: a session shows the pane it last wrote from.

@@ -47,7 +47,8 @@ export function age(since: string, now: number): string {
   return `${Math.floor(minutes / 1440)}d`
 }
 
-const sig = (a: Ask) => `${a.id}\t${a.since}\t${a.text}`
+// req asks marks an orphaned request's asks with "[orphaned] ", which can come or go between drawing and pressing: the same ask either way
+const sig = (a: Ask) => `${a.id}\t${a.since}\t${a.text.replace(/^\[orphaned\] /, '')}`
 
 async function fetchAsks($: EngineInterface): Promise<Ask[] | null> {
   try {
@@ -95,7 +96,8 @@ async function approve($: EngineInterface, targets: Ask[], message: (live: Ask[]
   for (const x of sigs) held.add(x)
   await update($, pressed, p => [...p, ...sigs])
   const found = await fetchAsks($)
-  const live = fresh.filter(t => found?.some(a => a.yesNo && sig(a) === sig(t)))
+  // as req lists them now, so an approval for a request that just turned orphaned says so
+  const live = (found ?? []).filter(a => a.yesNo && fresh.some(t => sig(t) === sig(a)))
   if (live.length > 0) {
     try {
       // asUser: the person pressed the button, so the model reads their words, not "the plugin sent a message"
