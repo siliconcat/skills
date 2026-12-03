@@ -253,6 +253,15 @@ test('a Yes for an ask that is gone or reworded sends nothing', async ($, on) =>
   await gone.ui.unmount()
 })
 
+test('a Yes for an ask whose request just turned orphaned is sent, saying so', async ($, on) => {
+  const { ui, sent, set } = await band($, on, ASKS)
+  const yes = await ui.findAll({ type: 'Button', text: /^Yes$/ })
+  set(ASKS.replace('merge #97?', '[orphaned] merge #97?'))
+  await ui.press({ key: yes[0].key })
+  expect(sent).toEqual(['R-0007: yes — [orphaned] merge #97?'])
+  await ui.unmount()
+})
+
 test('Yes to all sends only the asks still open at press time', async ($, on) => {
   const { ui, sent, set } = await band($, on, ASKS)
   await ui.findAll({ type: 'Button' })
