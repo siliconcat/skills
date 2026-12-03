@@ -38,7 +38,7 @@ req open                          one line per open request: mine, other:<sessio
                                   terminal, label), [pid N tty] outside hc, [was t7 ...] as last recorded once it has ended
 req show ID                       print a request
 req check [ID...]                 live state of the receipts of open (or given) requests
-req lint                          ledger size, role model, tools and emoji, git exclusion, stale requests
+req lint                          ledger size (lines and bytes), approvals for closed requests or past their date, role model, tools and emoji, git exclusion, stale requests
 EOF
 }
 
@@ -546,6 +546,18 @@ cmd_lint() {
   if [[ -f $ledger ]]; then
     local n; n=$(wc -l < "$ledger" | tr -d ' ')
     [[ $n -le 100 ]] || w "DIRECTOR.md is $n lines (budget 100): prune or migrate"
+    n=$(wc -c < "$ledger" | tr -d ' ')
+    [[ $n -le 10240 ]] || w "DIRECTOR.md is $n bytes (budget 10 KB): prune or migrate"
+    # standing approvals whose scope names only closed requests, or whose "until: YYYY-MM-DD" has passed
+    local ln ids until id shut
+    while IFS='|' read -r ln ids until; do
+      shut=""
+      for id in $ids; do if [[ -f $REQ/closed/$id.md ]]; then shut+=" $id"; else shut=""; break; fi; done
+      [[ -n $shut ]] && w "DIRECTOR.md:$ln: a standing approval scoped to closed${shut}: drop it"
+      [[ -n $until && $until < $TODAY ]] && w "DIRECTOR.md:$ln: a standing approval ran until $until: drop it or renew it"
+    done < <(perl -ne '$s = /^## Standing approvals/ ? 1 : /^## / ? 0 : $s; next unless $s && /^\s*[-*] /;
+      my ($scope) = /scope:(.*?)(?:until:|$)/; my @ids = ($scope // "") =~ /\bR-\d{4}\b/g; my ($u) = /until:\s*(\d{4}-\d\d-\d\d)/;
+      print "$.|@ids|", $u // "", "\n" if @ids || $u' "$ledger")
     grep -qE '^## (In flight|Findings|Backlog)' "$ledger" && w "DIRECTOR.md has old-style ledger sections: migrate"
     grep -qiE '^[[:space:]]*([-*+]|[0-9]+[.)])?[[:space:]]*([*][*])?worker mode([*][*])?[[:space:]]*:' "$ledger" || w "DIRECTOR.md has no Worker mode line: ask the user which permission mode workers start in"
   else

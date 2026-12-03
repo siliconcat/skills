@@ -93,6 +93,25 @@ id=$(echo forced | req new); req worker "$id" builder > /dev/null
 req status "$id" done --force "closed anyway" > /dev/null || fail "--force did not close"
 has "director/requests/closed/$id.md" "$(date +%F): closed anyway"
 printf -- '---\nid: R-0098\nstatus: done\nworkers: [old]\n---\n' > director/requests/closed/R-0098.md
+# standing approvals scoped only to closed requests, or past their "until:" date; and the byte budget
+cp DIRECTOR.md "$T/ledger.bak"; sid=$(echo "still open" | req new)
+cat > DIRECTOR.md <<EOF
+## Standing approvals
+- Merge freely — scope: R-0098 — until: R-0098 closes (2026-11-01)
+- Deploy at night — scope: night of 1-2 Jan — until: 2020-01-01 (2019-12-01)
+- Keep going — scope: $sid, R-0098 — until: $sid closes (2026-11-01)
+- Publish Artifacts — scope: this workspace — until: the user revokes it (2020-01-01)
+## Missions
+- old — scope: R-0098
+EOF
+out=$(req lint || true)
+grep -qF 'DIRECTOR.md:2: a standing approval scoped to closed R-0098: drop it' <<< "$out" || fail "lint missed an approval for a closed request: $out"
+grep -qF 'DIRECTOR.md:3: a standing approval ran until 2020-01-01' <<< "$out" || fail "lint missed a lapsed approval: $out"
+grep -qE 'DIRECTOR.md:(4|5|7):' <<< "$out" && fail "lint flagged a current approval or a mission: $out"
+grep -q 'bytes (budget' <<< "$out" && fail "lint flagged a small DIRECTOR.md's size"
+head -c 10300 /dev/zero | tr '\0' x >> DIRECTOR.md
+out=$(req lint || true); grep -qE 'DIRECTOR.md is [0-9]+ bytes \(budget 10 KB\)' <<< "$out" || fail "lint missed DIRECTOR.md over 10 KB: $out"
+cp "$T/ledger.bak" DIRECTOR.md; req status "$sid" dropped "test" > /dev/null
 id2=$(echo stale | req new); req worker "$id2" investigator > /dev/null
 touch -t 202601010000 "director/requests/open/$id2.md"
 out=$(req lint || true)
@@ -274,6 +293,8 @@ mkdir -p director/reports; echo report > director/reports/R-0001-builder.md
 [[ -z $(rc $'Done.\nFull report: director/reports/R-0001-builder.md') ]] || fail "report-check blocked a good reply"
 rc 'Done, all good.' | grep -q '"block"' || fail "report-check let a reply without a report file through"
 rc "$(printf 'line %s\n' $(seq 1 20); echo director/reports/R-0001-builder.md)" | grep -q 'is 21 lines' || fail "report-check let a long reply through"
+# blank and whitespace-only lines don't count: 14 lines of text and a report path, spaced out, pass
+[[ -z $(rc "$(printf 'line %s\n\n  \n' $(seq 1 14); echo director/reports/R-0001-builder.md)") ]] || fail "report-check counted blank lines"
 mkdir -p dags; echo x > dags/a_dag.py
 out=$(rc "$(printf 'line %s\n' $(seq 1 20); echo 'deleted dags/a_dag.py'; echo director/reports/R-0001-builder.md)")
 grep -q 'in director/reports/R-0001-builder.md' <<< "$out" || fail "report-check named a source file as the report: $out"
