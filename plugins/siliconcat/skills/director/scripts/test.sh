@@ -2,8 +2,9 @@
 # Self-test for req, director-audit, director-retro, the hooks and hc-worker, in a throwaway git repo.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-unset CLAUDE_CODE_SESSION_ID
+unset CLAUDE_CODE_SESSION_ID HC_TERMINAL_ID HERDR_ENV HERDR_PANE_ID  # the suite may itself run in a Herdr terminal
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
+export CLAUDE_CONFIG_DIR=$T/claude  # owner states read session transcripts from here, not the user's
 cd "$T"; git init -q .
 req() { "$HERE/req" "$@"; }
 fail() { echo "FAIL: $*"; exit 1; }
@@ -184,6 +185,71 @@ CLAUDE_CODE_SESSION_ID=sess-dddddddd-4 req adopt R-9999 2>/dev/null && fail "ado
 rid=$(echo "retro" | req new --retro --mission m9); has "director/requests/open/$rid.md" 'kind: retro'; has "director/requests/open/$rid.md" 'mission: m9'
 echo x | req new --bogus 2>/dev/null && fail "req new accepted an unknown flag"
 req status "$rid" dropped "test" > /dev/null
+
+# where a request is worked, and whether its owner is live, idle or gone (orphaned)
+L=$T/live; mkdir -p "$L/bin" "$CLAUDE_CONFIG_DIR/projects/-proj"
+# a fake hc: t7 runs Claude Code in "Copilot / 1", t8 is a shell
+cat > "$L/bin/hc" <<'EOF'
+#!/bin/sh
+case $1 in
+  get) echo '{"address":"'"$2"'","labels":{"where":"Copilot / 1"}}' ;;
+  ls) echo '{"terminals":[{"address":"t7","agent":"claude-code","state":"live"},{"address":"t8","agent":"zsh","state":"live"}]}' ;;
+esac
+EOF
+chmod +x "$L/bin/hc"
+NOHC=$(tr : '\n' <<< "$PATH" | while IFS= read -r d; do [[ -x $d/hc ]] || printf '%s:' "$d"; done)
+age() { perl -e 'utime time - $ARGV[0], time - $ARGV[0], $ARGV[1]' "$1" "$2"; }
+transcript() { local p=$CLAUDE_CONFIG_DIR/projects/-proj/$1.jsonl; echo '{}' > "$p"; age "$2" "$p"; }
+st() { CLAUDE_CODE_SESSION_ID=sess-viewer PATH=${2:-$L/bin:$PATH} req open | grep "^$1 " || true; }
+# req new in a Herdr terminal records it and its label; outside Herdr, nothing
+hid=$(echo "in herdr" | HC_TERMINAL_ID=t7 PATH=$L/bin:$PATH CLAUDE_CODE_SESSION_ID=sess-idle req new); hf=director/requests/open/$hid.md
+has "$hf" 'terminal: t7'; has "$hf" 'where: Copilot / 1'
+[[ $(awk '/^---$/{n++} /^(terminal|where):/{printf "%s", n}' "$hf") == 11 ]] || fail "terminal lines landed outside the front matter"
+nid=$(echo "no herdr" | CLAUDE_CODE_SESSION_ID=sess-gone req new); nf=director/requests/open/$nid.md
+grep -q '^terminal:\|^where:' "$nf" && fail "req new recorded a terminal outside Herdr"
+# hc there but down: the terminal is recorded without a label
+printf '#!/bin/sh\nexit 1\n' > "$L/hcdown"; mkdir -p "$L/down"; cp "$L/hcdown" "$L/down/hc"
+did=$(echo "hc down" | HC_TERMINAL_ID=t9 PATH=$L/down:$PATH CLAUDE_CODE_SESSION_ID=sess-down req new) || fail "req new failed with hc down"
+has "director/requests/open/$did.md" 'terminal: t9'; grep -q '^where:' "director/requests/open/$did.md" && fail "a label was recorded with hc down"
+# verdicts from the transcript's last write
+transcript sess-idle 18000; transcript sess-gone 259200
+st "$nid" | grep -q 'other:sess-gon  gone 3d ' || fail "a session silent 3 days is not gone: $(st "$nid")"
+st "$hid" | grep -qE 'idle 5h +\[t7 Copilot / 1\] in herdr$' || fail "a session silent 5 hours is not idle with its label: $(st "$hid")"
+transcript sess-idle 30; st "$hid" | grep -q ' live ' || fail "a session written a minute ago is not live: $(st "$hid")"
+# silent 3 days but its terminal still runs Claude Code: idle, not gone; with hc absent, gone
+transcript sess-idle 259200
+st "$hid" | grep -q 'idle 3d ' || fail "a session in a live terminal was called gone: $(st "$hid")"
+st "$hid" "$NOHC" | grep -q 'gone 3d ' || fail "with hc absent, a silent session is not gone: $(st "$hid" "$NOHC")"
+st "$hid" "$L/down:$PATH" | grep -q 'gone 3d ' || fail "with hc down, a silent session is not gone"
+sed -i.bak 's/^terminal: t7$/terminal: t8/' "$hf" && rm "$hf.bak"
+st "$hid" | grep -q 'gone 3d ' || fail "a terminal running a shell kept the owner idle: $(st "$hid")"
+sed -i.bak "s/^terminal: t8\$/terminal: t7/" "$hf" && rm "$hf.bak"
+# no transcript on this machine: the request file's last write is the clock
+st "$did" "$NOHC" | grep -q ' live ' || fail "a fresh request with no transcript is not live: $(st "$did" "$NOHC")"
+age 172800 "director/requests/open/$did.md"; st "$did" "$NOHC" | grep -q 'gone 2d ' || fail "an old request with no transcript is not gone"
+CLAUDE_CODE_SESSION_ID=sess-gone PATH=$NOHC req open | grep "^$nid " | grep -q ' mine  *live ' || fail "the owner's own request is not live"
+xid=$(echo "nobody's" | req new); st "$xid" | grep -qE ' unowned +-  ' || fail "an unowned request has no - for its state: $(st "$xid")"
+req status "$xid" dropped "test" > /dev/null
+# asks and lint surface orphaned requests; the band's columns stay as they were
+req ask "$nid" "pick a name" > /dev/null; req ask "$hid" "merge it?" --yes-no > /dev/null
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req asks)
+grep -qE "^$nid	[0-9TZ:-]+	\[orphaned\] pick a name	open\$" <<< "$out" || fail "an orphaned request's ask is not marked: $out"
+grep -qE "^$hid	[0-9TZ:-]+	merge it\?	yes-no\$" <<< "$out" || fail "an idle request's ask changed: $out"
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req lint) && fail "lint passed with an orphaned request"
+grep -qF "$nid is orphaned: its owner session sess-gon has been silent 3d and it has 1 open asks" <<< "$out" || fail "lint: $out"
+grep -q "$hid is orphaned" <<< "$out" && fail "lint called a request in a live terminal orphaned"
+# adopt takes an orphaned request without --force, records the new workspace, and still refuses an idle one
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer HC_TERMINAL_ID=t7 PATH=$L/bin:$PATH req adopt "$nid") || fail "adopt refused an orphaned request"
+grep -q "orphaned: owner gone 3d" <<< "$out" || fail "adopt output: $out"
+has "$nf" 'owner: sess-viewer'; has "$nf" 'terminal: t7'
+CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req adopt "$did" > /dev/null || fail "adopt refused an orphaned request with no transcript"
+transcript sess-idle 18000
+CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req adopt "$hid" 2>/dev/null && fail "adopt took an idle session's request without --force"
+# a later write by the owner outside Herdr clears the terminal it no longer runs in; another session's write leaves it
+CLAUDE_CODE_SESSION_ID=sess-other req receipt "$nid" https://example.com/x > /dev/null; has "$nf" 'terminal: t7'
+CLAUDE_CODE_SESSION_ID=sess-viewer req receipt "$nid" https://example.com/y > /dev/null
+grep -q '^terminal:\|^where:' "$nf" && fail "the owner's write outside Herdr kept the old terminal"
+for x in "$hid" "$nid" "$did"; do req status "$x" dropped --force "test" > /dev/null; done
 
 # report-check stop hook
 rc() { jq -n --arg m "$1" --arg c "$T" --argjson a "${2:-false}" '{last_assistant_message: $m, cwd: $c, stop_hook_active: $a}' | "$HERE/report-check"; }

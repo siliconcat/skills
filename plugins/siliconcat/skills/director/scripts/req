@@ -2,16 +2,22 @@
 # Director request store: one markdown file per request, open/ and closed/.
 # shortcut: the lock covers one machine; two machines sharing the store would need real sync.
 set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/transcripts.sh"
 
 STATUSES="open in-flight blocked done dropped"
+# an owner session whose transcript is silent this long is idle; this long and not open in a live terminal, gone
+IDLE_AFTER=3600
+GONE_AFTER=86400
 
 usage() {
   cat <<'EOF'
 req init                          create director/requests/{open,closed}, exclude director files from git
 req new [--mission NAME] [--retro]
                                   exact request text on stdin; prints the new id. Records this session as owner
-                                  (CLAUDE_CODE_SESSION_ID); --retro marks a retro request, which director-retro --since-last reads
-req adopt ID [--force]            make this session the owner of an open request; --force to take another session's
+                                  (CLAUDE_CODE_SESSION_ID) and its Herdr terminal and label (terminal:, where:), refreshed
+                                  on each later write by the owner; --retro marks a retro request, which director-retro --since-last reads
+req adopt ID [--force]            make this session the owner of an open request; --force to take a live or idle session's
+                                  (an orphaned one, whose owner is gone, needs no --force)
 req add ID                        addendum text on stdin, appended as said
 req status ID STATUS [--force] [OUTCOME]
                                   open|in-flight|blocked|done|dropped; done/dropped move to closed/,
@@ -20,11 +26,15 @@ req worker ID [--retire] NAME...  record the workers a request used, or mark the
 req receipt ID URL...             record links to PRs, runs, tickets
 req ask ID TEXT [--yes-no] | ID --done
                                   record what you need from the user (--yes-no, up to 100 characters: a plain yes answers it), or that they answered
-req asks                          open asks of open requests: id, since (UTC), text, yes-no|open, tab-separated
+req asks                          open asks of open requests: id, since (UTC), text, yes-no|open, tab-separated;
+                                  the text of an orphaned request's ask starts with "[orphaned] "
 req rework ID WORKER WHY          record a round of rework: a failed verify, a user correction, a reopen
 req stats                         closed requests without rework, and rework rounds by role
 req prune                         remove worktrees (own repo agent-*, repos in director/repos under this project's scratchpad) that are clean, pushed or squash-merged, untouched for an hour
-req open                          one line per open request: mine, other:<session> or unowned (made before owners)
+req open                          one line per open request: mine, other:<session> or unowned (made before owners);
+                                  the owner's state: live (transcript written in the last hour), idle <age> (silent, or
+                                  silent over a day but its terminal still runs Claude Code), gone <age> (silent over a
+                                  day: the request is orphaned), - when unowned; then [terminal label] when recorded
 req show ID                       print a request
 req check [ID...]                 live state of the receipts of open (or given) requests
 req lint                          ledger size, role model, tools and emoji, git exclusion, stale requests
@@ -94,6 +104,50 @@ set_front() {
 
 get_front() { awk -v k="$2" '/^---$/{n++; next} n==1 && index($0, k": ")==1 {print substr($0, length(k)+3); exit}' "$1"; }
 
+del_front() { KEY=$2 perl -ni -e '$n++ if /^---$/; print unless $n == 1 && /^\Q$ENV{KEY}\E:/' "$1"; }
+
+# this session's Herdr terminal and its label ("Copilot / 1"), tab-separated; nothing outside Herdr
+my_workspace() {
+  if [[ -n ${HC_TERMINAL_ID:-} ]]; then
+    printf '%s\t%s' "$HC_TERMINAL_ID" "$(hc get "$HC_TERMINAL_ID" 2>/dev/null | jq -r '.labels.where // empty' 2>/dev/null || true)"
+  elif [[ ${HERDR_ENV:-} == 1 && -n ${HERDR_PANE_ID:-} ]]; then
+    printf '%s\t%s' "$HERDR_PANE_ID" "$(herdr workspace list 2>/dev/null | jq -r --arg w "${HERDR_PANE_ID%%:*}" '.result.workspaces[]? | select(.workspace_id == $w) | .label' 2>/dev/null || true)"
+  fi
+}
+
+# record where the owner works, when this session owns the request; a session outside Herdr clears it
+record_workspace() {
+  local f=$1 t w
+  [[ -n ${CLAUDE_CODE_SESSION_ID:-} && $(get_front "$f" owner) == "$CLAUDE_CODE_SESSION_ID" ]] || return 0
+  IFS=$'\t' read -r t w <<< "$(my_workspace)" || true
+  if [[ -n $t ]]; then set_front "$f" terminal "$t"; else del_front "$f" terminal; fi
+  if [[ -n $w ]]; then set_front "$f" where "$w"; else del_front "$f" where; fi
+}
+
+# hc terminals running Claude Code now, space-padded; empty when hc is absent or down.
+# shortcut: herdr server panes are not checked (their ids are reused), so their owners get the transcript verdict alone.
+LIVE_TERMS=" "
+load_terms() {
+  command -v hc >/dev/null || return 0
+  LIVE_TERMS=" $(hc ls 2>/dev/null | jq -r '.terminals[]? | select(.state == "live" and .agent == "claude-code") | .address' 2>/dev/null | tr '\n' ' ' || true)"
+}
+
+ago() { local s=$1; if ((s < 3600)); then echo "$((s / 60))m"; elif ((s < 172800)); then echo "$((s / 3600))h"; else echo "$((s / 86400))d"; fi; }
+
+# the owner session's state: live, idle <age> or gone <age> (orphaned); nothing when unowned. Its clock is the
+# transcript's last write, or the request file's for a session whose transcript is not on this machine.
+owner_state() {
+  local f=$1 o s age t
+  o=$(get_front "$f" owner); [[ -n $o ]] || return 0
+  [[ $o == "${CLAUDE_CODE_SESSION_ID:-}" ]] && { echo live; return; }
+  s=$(session_file "$o") || s=$f
+  age=$(( $(date +%s) - $(perl -e 'print +(stat shift)[9]' "$s") ))
+  t=$(get_front "$f" terminal)
+  if ((age < IDLE_AFTER)); then echo live
+  elif ((age < GONE_AFTER)) || [[ -n $t && $LIVE_TERMS == *" $t "* ]]; then echo "idle $(ago "$age")"
+  else echo "gone $(ago "$age")"; fi
+}
+
 cmd_init() {
   mkdir -p "$REQ/open" "$REQ/closed"
   in_git || { echo "initialised $REQ (not a git repo)"; return; }
@@ -146,13 +200,14 @@ $text
 
 ## Receipts
 EOF
+  record_workspace "$REQ/open/$id.md"
   echo "$id"
 }
 
 cmd_add() {
   local f; f=$(path_of "${1:?id}")
   local text; text=$(read_stdin)
-  lock
+  lock; record_workspace "$f"
   append_to_section "$f" Addenda "- $TODAY: $(printf '%s' "$text" | sed '2,$s/^/  /')"
   echo "${1} addendum recorded"
 }
@@ -169,11 +224,14 @@ cmd_adopt() {
   [[ -n ${CLAUDE_CODE_SESSION_ID:-} ]] || die "CLAUDE_CODE_SESSION_ID is unset: this session has no id to own $id with"
   local f; f=$(path_of "$id")
   [[ $f == "$REQ/open/$id.md" ]] || die "$id is closed"
-  [[ $force == 1 ]] || guard_owner "$f" "$id"
+  local state; state=$(owner_state "$f")
+  [[ $force == 1 || $state == gone* ]] || guard_owner "$f" "$id"
   local was; was=$(get_front "$f" owner)
   lock
   set_front "$f" owner "$CLAUDE_CODE_SESSION_ID"
-  echo "$id adopted (was ${was:-unowned})"
+  record_workspace "$f"
+  [[ $state == gone* ]] && state=", orphaned: owner $state" || state=""
+  echo "$id adopted (was ${was:-unowned})$state"
 }
 
 cmd_status() {
@@ -187,7 +245,7 @@ cmd_status() {
     local live; live=$(live_workers "$f")
     [[ -z $live ]] || die "$id still has live workers: $live. Shut them down, then: req worker $id --retire $live (or --force)"
   fi
-  lock
+  lock; record_workspace "$f"
   set_front "$f" status "$st"
   [[ -n $outcome ]] && append_to_section "$f" Outcome "$TODAY: $outcome"
   [[ $st == done || $st == dropped ]] && perl -pi -e 's/^- \[ \] (?=\d{4}-\d\d-\d\dT)/- [x] /' "$f"
@@ -217,7 +275,7 @@ cmd_worker() {
   if [[ $key == retired ]]; then
     for w in "$@"; do [[ ",$(list_front "$f" workers)," == *",$w,"* ]] || die "$w is not a worker of $id"; done
   fi
-  lock
+  lock; record_workspace "$f"
   local cur; cur=$(list_front "$f" $key)
   for w in "$@"; do [[ ",$cur," == *",$w,"* ]] || cur=${cur:+$cur,}$w; done
   set_front "$f" $key "[${cur//,/, }]"
@@ -234,7 +292,7 @@ cmd_receipt() {
   local id=${1:?id}; shift
   [[ $# -gt 0 ]] || die "give at least one url"
   local f; f=$(path_of "$id")
-  lock
+  lock; record_workspace "$f"
   local u
   for u in "$@"; do grep -qxF -- "- $u" "$f" || append_to_section "$f" Receipts "- $u"; done
   echo "$id receipts recorded"
@@ -257,7 +315,7 @@ cmd_ask() {
   text=${text//$'\n'/ }
   [[ -z $kind || ${#text} -le $YES_NO_MAX ]] || die "a --yes-no ask is one short sentence, at most $YES_NO_MAX characters (this one is ${#text}); shorten it or leave out --yes-no"
   local f; f=$(path_of "$id")
-  lock
+  lock; record_workspace "$f"
   if [[ $text == --done ]]; then
     perl -pi -e 's/^- \[ \] (?=\d{4}-\d\d-\d\dT)/- [x] /' "$f"
     echo "$id asks answered"
@@ -270,17 +328,20 @@ cmd_ask() {
 
 # open asks of open requests, one per line: id, since (UTC), text, yes-no or open, tab-separated
 cmd_asks() {
-  local f
+  local f mark
   for f in "$REQ"/open/R-*.md; do
     [[ -f $f ]] || continue
-    ID=$(basename "$f" .md) perl -ne 'print "$ENV{ID}\t$1\t$3\t", ($2 ? "yes-no" : "open"), "\n" if /^- \[ \] ([0-9TZ:-]*)( \(yes-no\))?: (.*)/' "$f"
+    grep -q '^- \[ \] ' "$f" || continue
+    # the band parses these columns, so an orphaned request's asks say so in the text
+    mark=""; [[ $(owner_state "$f") == gone* ]] && mark="[orphaned] "
+    ID=$(basename "$f" .md) MARK=$mark perl -ne 'print "$ENV{ID}\t$1\t$ENV{MARK}$3\t", ($2 ? "yes-no" : "open"), "\n" if /^- \[ \] ([0-9TZ:-]*)( \(yes-no\))?: (.*)/' "$f"
   done
 }
 
 cmd_rework() {
   local id=${1:?id} who=${2:?worker} why=${3:?why}
   local f; f=$(path_of "$id")
-  lock
+  lock; record_workspace "$f"
   append_to_section "$f" Outcome "$TODAY: rework ($who): $why"
   echo "$id rework recorded for $who"
 }
@@ -315,7 +376,14 @@ owner_mark() {
 summary_line() {
   local f=$1 first
   first=$(awk '/^## Request$/{getline; print; exit}' "$f" | cut -c1-80)
-  printf '%s  %-9s  %s  %-14s  %-14s  %s\n' "$(get_front "$f" id)" "$(get_front "$f" status)" "$(get_front "$f" date)" "$(get_front "$f" mission)" "$(owner_mark "$f")" "$first"
+  printf '%s  %-9s  %s  %-14s  %-14s  %-8s  %s%s\n' "$(get_front "$f" id)" "$(get_front "$f" status)" "$(get_front "$f" date)" "$(get_front "$f" mission)" "$(owner_mark "$f")" "$(owner_state "$f" | grep . || echo -)" "$(where_of "$f")" "$first"
+}
+
+# "[t25 Copilot / 1] ", or nothing when no terminal was recorded
+where_of() {
+  local t; t=$(get_front "$1" terminal)
+  [[ -n $t ]] && printf '[%s] ' "$(echo "$t $(get_front "$1" where)" | sed 's/ *$//')"
+  return 0
 }
 
 # pushed = on a remote branch; or landed by squash: the files it changed match origin's default branch, or its whole
@@ -454,7 +522,12 @@ cmd_lint() {
   while IFS=$'\t' read -r f since text _; do
     [[ -n $f && $since < $day ]] && w "$f has waited on the user since $since: $text"
   done < <(cmd_asks)
-  local live
+  local live state
+  for f in "$REQ"/open/R-*.md; do
+    [[ -f $f ]] || continue
+    state=$(owner_state "$f"); [[ $state == gone* ]] || continue
+    w "$(basename "$f" .md) is orphaned: its owner session $(get_front "$f" owner | cut -c1-8) has been silent ${state#gone } $(where_of "$f")and it has $(grep -c '^- \[ \] [0-9]' "$f" || true) open asks; adopt it (req adopt $(basename "$f" .md)) or tell the user"
+  done
   for f in "$REQ"/open/R-*.md "$REQ"/closed/R-*.md; do
     [[ -f $f ]] || continue
     live=$(live_workers "$f"); [[ -n $live ]] || continue
@@ -467,6 +540,7 @@ cmd_lint() {
 }
 
 cmd=${1:-}; shift || true
+case $cmd in adopt|asks|open|check|lint) load_terms ;; esac
 case $cmd in
   init) cmd_init ;;
   new) cmd_new "$@" ;;

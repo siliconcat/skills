@@ -45,4 +45,4 @@ If a worker is blocked anyway, hc types a line into this session (`<hc>t13 probe
 ## What else changes
 
 - **`director-audit`** reads this session's subagent transcripts, so it doesn't see Herdr workers: skip section 1 step 5 for them. `director-retro` does read them, through `director/workers.tsv`.
-- **Section 1 step 4**: a worker an open request lists as live is live if `hc ls` (server: `herdr agent list`, yours only) shows it, not `ListAgents`; only workers of requests this session owns are retired.
+- **Section 1 step 4**: a worker an open request lists as live is live if `hc ls` (server: `herdr agent list`, yours only) shows it, not `ListAgents`; only workers of requests this session owns are retired. `req open` shows each owner's terminal (`[t25 Copilot / 1]`): `hc attach` it to see that director, and an owner whose terminal `hc ls` still shows running Claude Code is never called gone. On the server the pane is recorded but not checked (pane ids are reused), so the transcript alone decides.
