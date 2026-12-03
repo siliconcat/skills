@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stop hook for director workers (a role file's Stop hook runs as SubagentStop): the final reply
-# must be at most 15 lines and name a report file that exists. Missing input lets the worker stop.
+# must be at most 15 non-blank lines and name a report file that exists. Missing input lets the worker stop.
 set -euo pipefail
 
 in=$(cat)
@@ -32,9 +32,9 @@ if [[ -n $report && -n $gd && $gd != "$cd_" ]]; then
   [[ $abs == "$top"/* && ! -f $main/$rel ]] && block "You are in a linked worktree, and the director reads reports from the main checkout. Write the report to $main/$rel (or move it there), then reply with that path and a summary of at most 15 lines."
 fi
 
-n=$(printf '%s\n' "$msg" | wc -l | tr -d ' ')
+n=$(printf '%s\n' "$msg" | grep -c '[^[:space:]]' || true)
 if [[ $n -gt 15 ]]; then
-  [[ -n $report ]] && block "Your reply is $n lines. The full report is in $report; reply with its path and a summary of at most 15 lines."
-  block "Your reply is $n lines. Put the details in the report file your brief names (director/reports/R-NNNN-<you>.md, or your scratchpad), then reply with its path and a summary of at most 15 lines."
+  [[ -n $report ]] && block "Your reply is $n lines (blank lines not counted). The full report is in $report; reply with its path and a summary of at most 15 lines."
+  block "Your reply is $n lines (blank lines not counted). Put the details in the report file your brief names (director/reports/R-NNNN-<you>.md, or your scratchpad), then reply with its path and a summary of at most 15 lines."
 fi
 exit 0
