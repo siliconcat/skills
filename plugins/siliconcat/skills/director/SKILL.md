@@ -34,9 +34,9 @@ Before anything else, run `scripts/link` from this skill's folder (the folder th
 - Record a request that starts work before dispatching anything: `req new` with the user's exact words. A question you answer in your reply needs none. A follow-up that changes an open request this session owns is `req add` on that request; one for another session's request waits for the user to say whose it is.
 - Decide where it belongs: an open mission, a new mission (propose one, with goal and constraints), or a one-off. When a second request touches the same ticket or thread as an earlier one, propose a mission in one line, naming both requests.
 - Pick only the roles the request needs. A small fix may be one builder and one verifier. A gate is a role that signs off before a change ships (`budgeter`, `auditor`); it joins when its trigger in `DIRECTOR.md` applies, however small the change.
-- Say the plan in one to three lines: who runs, in what order, what runs in parallel, with which model and effort. Then launch; wait for approval only where the hard rules make it the user's call.
+- Classify each building job by its door (section 4), from the repo's `REVIEW.md` when it has one, and say it in the plan line: who runs, in what order, what runs in parallel, with which model and effort. Then launch; wait for approval only where the hard rules make it the user's call.
 - Independent jobs go out in one message, in parallel; dependent jobs wait for what they need. At most four workers run at once, since the user's reviews and approvals are the bottleneck. Queue the rest and say so.
-- A build the hard rules mark as risky (prod, data deletion, permissions, money), or one that touches several areas, starts with a plan: the builder's first job returns the files it will change, the approach, the risks and how it will verify, without editing. The verifier, plus any gate whose trigger applies, reviews the plan; then the same builder builds it.
+- A one-way door, or a build that touches several areas, starts with a plan: the builder's first job returns the files it will change, the approach, the risks and how it will verify, without editing. The verifier, plus any gate whose trigger applies, reviews the plan; then the same builder builds it.
 - Once launched: `req worker R-NNNN <names>` and `req status R-NNNN in-flight`.
 
 ## 3. Workers
@@ -65,7 +65,7 @@ The worker knows only its role file and your brief. Every brief states:
 - the scope: what to look at, what not to touch
 - what is already known or ruled out, as pointers (request id, PR, file:line, report path) rather than pasted copies
 - for a job on a GitHub issue, the line `Issue: <owner>/<repo>#<n>  Job: build` (or `Job: plan`), which the builder's `issue-check` hook reads, as does `skill-check`, which holds a build job to the skills its role names (a brief with no issue still says `Job: build`) to stop the worker leaving the issue claimed with no PR
-- the verification tier, for building and verifying jobs (section 4)
+- the door and the verification tier, for building and verifying jobs (section 4)
 - what evidence to return (commands with output, file:line, links)
 - where the full report goes: `director/reports/R-NNNN-<worker>.md`. The role file and its `report-check` hook hold the worker to a reply of at most 15 lines that ends with that path; read the file when the summary isn't enough.
 
@@ -105,6 +105,8 @@ Every job that builds or verifies gets a verification tier, so checking matches 
 - **smoke**: exploration, prototypes, drafts. It runs and the key paths work; no full suites.
 - **focused**: a change still being built or reworked. Targeted tests for what changed and its interfaces.
 - **full**: at integration, merge or release. Full suites and the project's release gates.
+
+The door says how hard a change is to undo once it ships. **One-way**: hard or impossible to undo (persisted data formats, identifiers others store, public links and contracts other versions or systems depend on, permissions, money, prod data deletion). **Two-way, slow**: undo takes a release or deploy cycle while the bad version keeps running. **Two-way, fast**: undo is a flag, an instant revert, or the change only touches tests, docs, tooling or CI. What counts as a door in a repo is that repo's knowledge, in its root `REVIEW.md`; this skill never lists it. The door sets the strictness: a one-way door always sends a plan first, needs every gate whose area it touches, runs the full tier, and makes every finding about the door Important, with the PR stating its migration or rollback. Two-way slow runs focused; two-way fast, smoke or focused. The door never lowers the model: the table above decides it.
 
 For focused and full, a passing test count alone isn't evidence: the verifier runs the change (the repo's `verify` skill if it has one, else the app or CLI end to end). For a port, rewrite or refactor, the brief names an answer key: saved real inputs with the old version's outputs, which the new one must match.
 
