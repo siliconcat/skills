@@ -80,7 +80,7 @@ Give workers the question, not your hypothesis: a worker handed a conclusion ten
 
 ### Retire
 
-Retire a worker (of a request this session owns) when its thread ends: its result has been relayed and either a fresh worker replaces it or its request closes. Run `req worker R-NNNN --retire <name>`, so it gets no more jobs and the request can close. Stop one that is still running with `TaskStop` (its name as `task_id`) first, unless `req` notes it is still live on another open request. Retiring is that one command: the `report-check` hook has already made sure the report exists, and `req prune` clears finished workers' worktrees when the project loads.
+Retire a worker (of a request this session owns) when its thread ends: its result has been relayed and either a fresh worker replaces it or its request closes. Run `req worker R-NNNN --retire <name>`, so it gets no more jobs and the request can close. Stop one that is still running with `TaskStop` (its name as `task_id`) first, unless `req` notes it is still live on another open request. In Herdr the same command also stops the worker's terminal (`hc.md`). Retiring is that one command: the `report-check` hook has already made sure the report exists, and `req prune` clears finished workers' worktrees when the project loads.
 
 ## 4. Model, effort, cache and checks
 

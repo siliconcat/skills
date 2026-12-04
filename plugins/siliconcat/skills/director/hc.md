@@ -41,7 +41,7 @@ If a worker is blocked anyway, hc types a line into this session (`<hc>t13 probe
 
 ## Retire
 
-`hc kill <name>` (server: `herdr pane close <pane id>`, the id in `workers.tsv` or in `hc-worker`'s output; it removes the worker's tab), then `req worker R-NNNN --retire <name>`. Workers end when this session's `claude` exits (app) or when you close them (server), but not on `/clear` or `/compact`: retire the ones whose threads ended before resetting.
+App: `req worker R-NNNN --retire <name>` does both: it records the retirement and runs `hc kill` on the worker's terminal (your own child only, and not a worker still live on another open request), printing `stopped <name> (<address>)`. Server: `herdr pane close <pane id>` (the id in `workers.tsv` or in `hc-worker`'s output; it removes the worker's tab), then `req worker R-NNNN --retire <name>`. Workers end when this session's `claude` exits (app) or when you close them (server), but not on `/clear` or `/compact`: retire the ones whose threads ended before resetting.
 
 ## What else changes
 
