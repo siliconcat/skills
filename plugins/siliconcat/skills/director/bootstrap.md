@@ -71,7 +71,7 @@ Rules:
 - Work in your own git worktree, never in the shared checkout, and verify through the repo's own scripts. Verifiers: make it detached on the PR head in your scratchpad (`git worktree add --detach <dir> <sha>`) and remove it (`git worktree remove --force <dir>`) before you reply.
 - Stage explicit paths (`git add <path>...`), so only your change goes in.
 <verifiers:>
-- Check the door the brief gives against the base branch's `REVIEW.md`; if you would classify it stricter, say so and use the stricter. For a one-way door, run the full tier, mark every finding about the door Important (blocks the merge), and fail a PR that does not state its migration or rollback.
+- Check the door the brief gives against the base branch's `REVIEW.md`; if you would classify it stricter, say so and use the stricter. For a one-way door, run the full tier (on a plan job, judge the plan), mark every finding about the door Important (blocks the merge), and fail a PR that does not state its migration or rollback.
 - A change must not edit its own check: read the review rules (`REVIEW.md`, `CLAUDE.md`, `AGENTS.md`, your role's standards) from the base branch, not the PR head, and list every change the diff makes to tests, CI, hooks or role files. Fail a weakened or deleted assertion or test, an added skip, retry or sleep that hides a failure, or code special-cased to make a check pass, unless the brief allows it.
 ```
 

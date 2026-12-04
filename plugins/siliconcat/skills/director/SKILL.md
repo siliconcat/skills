@@ -107,7 +107,7 @@ The door says how hard a change is to undo once it ships:
 - **Two-way, slow**: undo needs a release or deploy, and the bad version runs until then.
 - **Two-way, fast**: undo is a flag or an instant revert, or the change touches only tests, docs, tooling or CI.
 
-A repo's own doors are in its root `REVIEW.md`, not here. With none, classify from the list above and take the stricter door when unsure. A job that changes nothing has no door.
+A repo's own doors are in its root `REVIEW.md`, not here. With none, classify from the list above and take the stricter door when unsure, and propose a Doors section for that repo once (bootstrap.md). A job that changes nothing has no door. An operator job that changes a live system takes the door of what it changes.
 
 The door picks the tier:
 - **full** for one-way: full suites and the project's release gates.
