@@ -388,7 +388,7 @@ grep -q "repeated in briefs to verifier across requests (move to its role file):
 # req prune: only clean, pushed, idle agent worktrees go
 P=$T/prune; git init -q --bare "$P/origin.git"; git init -q "$P/repo"; cd "$P/repo"
 g() { git -c user.email=t@t -c user.name=t "$@"; }
-g commit -q --allow-empty -m base; git remote add origin "$P/origin.git"; git push -q origin HEAD:main 2>/dev/null; git fetch -q origin
+g commit -q --allow-empty -m base; git remote add origin "$P/origin.git"; git push -q "$P/origin.git" HEAD:main 2>/dev/null; git fetch -q origin
 mkdir -p .claude/worktrees director/requests/open
 for n in pushed dirty unpushed recent; do git worktree add -q -b "worktree-agent-$n" ".claude/worktrees/agent-$n" origin/main 2>/dev/null; done
 echo x > .claude/worktrees/agent-dirty/f
@@ -404,7 +404,7 @@ grep -q 'pruned 1 agent worktrees, kept 3' <<< "$out" || fail "prune summary: $o
 cd "$T"; N=$(mktemp -d); trap 'rm -rf "${T:?}" "${N:?}"' EXIT; mkdir -p "$N/director/requests/open"; touch "$N/DIRECTOR.md"; cd "$N"
 slug="${N//\//-}"
 R=$T/other; git init -q --bare "$R-origin.git"; git init -q "$R"; git -C "$R" symbolic-ref HEAD refs/heads/main; cd "$R"
-echo a > a; echo b > b; g add a b; g commit -q -m base; git remote add origin "$R-origin.git"; git push -q origin HEAD:main 2>/dev/null; git fetch -q origin
+echo a > a; echo b > b; g add a b; g commit -q -m base; git remote add origin "$R-origin.git"; git push -q "$R-origin.git" HEAD:main 2>/dev/null; git fetch -q origin
 git remote set-head origin main >/dev/null
 printf '%s\n' '# comment' '' "$R" > "$N/director/repos"
 mine=$T/scratch/$slug/wt; other=$T/scratch/-some-other-project/wt; mkdir -p "$mine" "$other"
@@ -414,7 +414,7 @@ for n in squash stale dirty; do (cd "$mine/$n" && echo "$n" > "f-$n" && g add . 
 (cd "$other/foreign" && echo x > a && g commit -qam foreign)
 # main squash-merges both, then changes the file of "stale" again
 echo squash > f-squash; echo stale > f-stale; g add f-squash f-stale; g commit -q -m "squash merge"
-echo later > f-stale; g commit -qam "later change"; git push -q origin HEAD:main; git fetch -q origin
+echo later > f-stale; g commit -qam "later change"; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 echo dirt > "$mine/dirty/zzz"
 find "$mine" "$other" -exec touch -h -t 202601010000 {} +; echo dirt > "$mine/dirty/zzz"
 cd "$N"; out=$(req prune)
@@ -428,7 +428,7 @@ rm -f director/repos; out=$(req prune)
 
 # non-ASCII and renamed files, apostrophe repo path, patch-id landing
 cd "$R"
-echo m > mm; g add mm; g commit -q -m m2; git push -q origin HEAD:main; git fetch -q origin
+echo m > mm; g add mm; g commit -q -m m2; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 for n in uni ren pid pidx; do git worktree add -q -b "t-$n" "$mine/$n" origin/main 2>/dev/null; done
 (cd "$mine/uni" && echo u > "Málaga.txt" && g add . && g commit -q -m uni)
 (cd "$mine/ren" && git mv b b2 && g commit -qm ren)
@@ -436,7 +436,7 @@ for n in pid pidx; do (cd "$mine/$n" && echo p > "p-$n" && g add . && g commit -
 echo b > b2; g add b2; g commit -q -m "b2 only"
 echo p > p-pid; g add p-pid; g commit -q -m "squash pid"; echo later > p-pid; g commit -qam "later pid"
 echo different > p-pidx; g add p-pidx; g commit -q -m "other pidx"; echo later > p-pidx; g commit -qam "later pidx"
-git push -q origin HEAD:main; git fetch -q origin
+git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 find "$mine" -exec touch -h -t 202601010000 {} +
 RA="$T/it's #1 repo"; git clone -q "$R" "$RA"; git -C "$RA" worktree add -q -b t-apos "$mine/apos" origin/main; find "$mine/apos" -exec touch -h -t 202601010000 {} +
 printf '%s\n' "$R" "$RA" > "$N/director/repos"
@@ -446,9 +446,9 @@ for n in uni ren pidx; do [[ -d $mine/$n ]] || fail "prune removed $n: $out"; do
 [[ ! -d $mine/apos ]] || fail "apostrophe repo not pruned: $out"
 
 # patch-id must not ignore whitespace: same line at another indent is not the same change
-cd "$R"; printf 'p:\n  a: 1\n' > y.yaml; g add y.yaml; g commit -q -m y; git push -q origin HEAD:main; git fetch -q origin
+cd "$R"; printf 'p:\n  a: 1\n' > y.yaml; g add y.yaml; g commit -q -m y; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 git worktree add -q -b t-ws "$mine/ws" origin/main; (cd "$mine/ws" && printf 'p:\n  a: 1\nb: 2\n' > y.yaml && g commit -qam ws)
-printf 'p:\n  a: 1\n  b: 2\n' > y.yaml; g commit -qam nested; echo z > z; g add z; g commit -q -m z; echo zz > z; g commit -qam zz; git push -q origin HEAD:main; git fetch -q origin
+printf 'p:\n  a: 1\n  b: 2\n' > y.yaml; g commit -qam nested; echo z > z; g add z; g commit -q -m z; echo zz > z; g commit -qam zz; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 find "$mine/ws" -exec touch -h -t 202601010000 {} +
 cd "$N"; out=$(req prune); [[ -d $mine/ws ]] || fail "whitespace-only patch-id match removed: $out"
 
