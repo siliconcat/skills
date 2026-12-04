@@ -698,4 +698,32 @@ out=$(cd "$RR" && CLAUDE_CONFIG_DIR=$CFG "$HERE/director-audit" 2>&1) || fail "d
 grep -qF 'session: ' <<< "$out" || fail "director-audit output: $out"
 (cd "$RR" && CLAUDE_CONFIG_DIR=$T/nocfg "$HERE/director-audit" > /dev/null 2>&1) && fail "director-audit ran with no session"
 
+# retire in Herdr: kills the worker's own terminal, not another director's, not one still live on another open request; no hc, no change
+K=$T/kill; mkdir -p "$K/bin"
+cat > "$K/bin/hc" <<'FAKE'
+#!/bin/sh
+case $1 in
+  ls) echo '{"terminals":[{"address":"t1","name":"kw-a","parent":"t9"},{"address":"t2","name":"kw-b","parent":"t5"},{"address":"t3","name":"kw-c","parent":"t9"},{"address":"t4","name":"kw-d","parent":"t9"}]}' ;;
+  kill) echo "$2" >> "$HC_CALLS"; [ "$2" = t4 ] && exit 1 ;;
+esac
+exit 0
+FAKE
+chmod +x "$K/bin/hc"
+export HC_CALLS=$K/calls; : > "$HC_CALLS"
+ka=$(echo kill-a | req new); kb=$(echo kill-b | req new)
+req worker "$ka" kw-a kw-b kw-c kw-d kw-none > /dev/null; req worker "$kb" kw-c > /dev/null
+out=$(HC_TERMINAL_ID=t9 PATH=$K/bin:$PATH req worker "$ka" --retire kw-a kw-b kw-c kw-d kw-none 2>&1)
+grep -qF 'stopped kw-a (t1)' <<< "$out" || fail "retire did not stop its own terminal: $out"
+grep -qF 'kw-b' <<< "$(grep stopped <<< "$out")" && fail "retire stopped another director's terminal: $out"
+grep -qF 'stopped kw-c' <<< "$out" && fail "retire stopped a worker live on another request: $out"
+grep -qF 'warning: could not stop kw-d (t4)' <<< "$out" || fail "a failed kill was not a warning: $out"
+grep -qF 'kw-none' <<< "$(grep -E 'stopped|warning' <<< "$out")" && fail "retire reported a worker with no terminal: $out"
+[[ $(tr '\n' ' ' < "$HC_CALLS") == "t1 t4 " ]] || fail "hc kill calls: $(cat "$HC_CALLS")"
+has director/requests/open/$ka.md 'retired: [kw-a, kw-b, kw-c, kw-d, kw-none]'
+: > "$HC_CALLS"; ka2=$(echo kill-a2 | req new); req worker "$ka2" kw-a > /dev/null
+PATH=$K/bin:$PATH req worker "$ka2" --retire kw-a > /dev/null   # HC_TERMINAL_ID unset: outside Herdr
+[[ ! -s $HC_CALLS ]] || fail "retire called hc outside Herdr"
+ka3=$(echo kill-a3 | req new); req worker "$ka3" kw-a > /dev/null
+HC_TERMINAL_ID=t9 PATH=$NOHC req worker "$ka3" --retire kw-a | grep -q 'retired: \[kw-a\]' || fail "retire failed with no hc on PATH"
+
 echo "all tests passed"

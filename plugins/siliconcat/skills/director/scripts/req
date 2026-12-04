@@ -22,7 +22,7 @@ req add ID                        addendum text on stdin, appended as said
 req status ID STATUS [--force] [OUTCOME]
                                   open|in-flight|blocked|done|dropped; done/dropped move to closed/,
                                   refused while a worker is not retired unless --force
-req worker ID [--retire] NAME...  record the workers a request used, or mark them shut down
+req worker ID [--retire] NAME...  record the workers a request used, or mark them shut down (in Herdr --retire also kills their terminals)
 req receipt ID URL...             record links to PRs, runs, tickets
 req ask ID TEXT [--yes-no] | ID --done
                                   record what you need from the user (--yes-no, up to 100 characters: a plain yes answers it), or that they answered
@@ -327,7 +327,7 @@ cmd_worker() {
   [[ ${1:-} == --retire ]] && { key=retired; shift; }
   [[ $# -gt 0 ]] || die "name at least one worker"
   local f; f=$(path_of "$id")
-  local w g
+  local w g keep=" " a
   if [[ $key == retired ]]; then
     for w in "$@"; do [[ ",$(list_front "$f" workers)," == *",$w,"* ]] || die "$w is not a worker of $id"; done
   fi
@@ -339,7 +339,15 @@ cmd_worker() {
   [[ $key == retired ]] || return 0
   for g in "$REQ"/open/R-*.md; do
     [[ -f $g && $g != "$f" ]] || continue
-    for w in "$@"; do [[ " $(live_workers "$g") " == *" $w "* ]] && echo "note: $w is still live on $(basename "$g" .md); keep it running"; done
+    for w in "$@"; do [[ " $(live_workers "$g") " == *" $w "* ]] && { echo "note: $w is still live on $(basename "$g" .md); keep it running"; keep+="$w "; }; done
+  done
+  # in Herdr, stop the worker's terminal too: only our own child, and not one another request still uses
+  [[ -n ${HC_TERMINAL_ID:-} ]] && command -v hc > /dev/null || return 0
+  for w in "$@"; do
+    [[ $keep == *" $w "* ]] && continue
+    a=$(hc ls 2>/dev/null | jq -r --arg n "$w" --arg p "$HC_TERMINAL_ID" 'first(.terminals[]? | select(.name == $n and .parent == $p) | .address) // empty' 2>/dev/null || true)
+    [[ -n $a ]] || continue
+    if hc kill "$a" > /dev/null 2>&1; then echo "stopped $w ($a)"; else echo "warning: could not stop $w ($a): hc kill failed" >&2; fi
   done
   return 0
 }
