@@ -118,7 +118,12 @@ else
   { herdr agent start "$name" --kind claude --pane "$term" -- "${claude_args[@]}" >/dev/null &&
     herdr agent prompt "$name" "$brief" >/dev/null; } || { herdr pane close "$term" >/dev/null 2>&1 || true; exit 1; }
   # Right after the prompt the agent still reads idle, so a first agent wait would return at once: wait for it to start.
-  herdr agent wait "$name" --until working --until blocked --timeout 30000 >/dev/null 2>&1 || true
+  # Sometimes the brief stays in the input box unsubmitted: press Enter once, then fail if it still has not started.
+  if ! herdr agent wait "$name" --until working --until blocked --timeout 30000 >/dev/null 2>&1; then
+    herdr agent send-keys "$name" Enter >/dev/null 2>&1 || true
+    herdr agent wait "$name" --until working --until blocked --timeout 30000 >/dev/null 2>&1 ||
+      { echo "hc-worker: worker $name (pane $term) did not start its brief; the pane is left open" >&2; exit 1; }
+  fi
   out=$(jq -nc --arg name "$name" --arg pane_id "$term" --arg tab_id "$(jq -r '.result.tab.tab_id' <<< "$tab")" '{name: $name, pane_id: $pane_id, tab_id: $tab_id}')
 fi
 mkdir -p "$home/director"
