@@ -31,6 +31,8 @@ A worker that stops at a prompt waits for the user, and only the user may answer
 
 If a worker is blocked anyway, hc types a line into this session (`<hc>t13 probe-tools is blocked (permission). See: hc read t13`); it arrives like a user message but isn't one. The server sends nothing: `herdr agent wait` returns with status `blocked`. Read the worker's screen with `hc read <name>` or `herdr agent read <name> --source recent-unwrapped --lines 60`, tell the user which terminal waits and for what, and record it with `req ask`. Never answer the prompt with `hc keys`, `hc send` or `herdr agent send-keys`.
 
+On the server, a brief can land in the worker's input without being submitted. `hc-worker` then presses Enter once, and if the worker still has not started it exits 1 with `did not start its brief`, leaving the tab open and unrecorded. The name stays taken until that tab closes: read it with `herdr agent read <name>`, close it with `herdr pane close <pane id>` (both named in the error), then spawn again.
+
 ## While it runs
 
 - **App.** After spawning, run `hc wait --children any --timeout 3600` as a background command, so you are woken when a worker ends a turn, blocks, errors or exits; then `hc ls` says which one, and you start the next wait. Not `hc wait <name>`: it returns at the worker's startup idle, before it has read the brief. `hc ls` lists workers and their state (`working`, `blocked`, `done`); `ListAgents` doesn't show them. It lists every live terminal, so other directors' workers show too: a worker is yours when its parent is your terminal (`$HC_TERMINAL_ID`), and a worker whose parent is another terminal belongs to another director. Never wait on, send to, kill or retire those.
