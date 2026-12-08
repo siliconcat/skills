@@ -752,4 +752,89 @@ PATH=$K/bin:$PATH req worker "$ka2" --retire kw-a > /dev/null   # HC_TERMINAL_ID
 ka3=$(echo kill-a3 | req new); req worker "$ka3" kw-a > /dev/null
 HC_TERMINAL_ID=t9 PATH=$NOHC req worker "$ka3" --retire kw-a | grep -q 'retired: \[kw-a\]' || fail "retire failed with no hc on PATH"
 
+# closing drops the approvals scoped only to that request; req tidy drops those of requests closed earlier and lists dangling work
+cd "$T"
+tq=$(echo tidy-q | req new --mission ship); tr=$(echo tidy-r | req new --mission ship); ts=$(echo tidy-s | req new)
+cat > DIRECTOR.md <<EOF
+## Standing approvals
+- Merge q — scope: $tq — until: $tq closes (2026-11-01)
+- Merge q and r — scope: $tq, $tr — until: $tr closes (2026-11-01)
+- Release q — scope: $tq — until: the user revokes it (2026-11-01)
+- Old one — scope: R-0098 — until: R-0098 closes or the user revokes it (2026-11-01)
+- Publish Artifacts — scope: this workspace — until: the user revokes it (2020-01-01)
+## Missions
+- ship (PROJ-1): goal ...
+- **empty** (PROJ-2): goal ...
+EOF
+rm -f director/dropped-approvals.md
+out=$(req status "$tq" "done" "shipped")
+grep -qF "dropped approval: - Merge q — scope: $tq" <<< "$out" || fail "close did not drop its approval: $out"
+grep -qE 'Merge q and r|Release q|Old one' <<< "$out" && fail "close dropped a shared, revoke-only or other request's approval: $out"
+grep -qF 'Merge q —' DIRECTOR.md && fail "dropped approval still in DIRECTOR.md"
+for s in 'Merge q and r' 'Release q' 'Old one' 'Publish Artifacts' '## Missions'; do has DIRECTOR.md "$s"; done
+has director/dropped-approvals.md "- $(date +%F): - Merge q — scope: $tq"
+out=$(req lint || true)
+grep -qF "scoped to closed $tq runs until revoked: ask the user" <<< "$out" || fail "lint missed a revoke-only approval of a closed request: $out"
+mkdir -p tbin; cat > tbin/gh <<'GH'
+#!/usr/bin/env bash
+case $3 in */pull/1) echo "PR merged 2026-12-01: done one" ;; */pull/2) echo "PR closed: dropped" ;; *) echo "PR open: still going" ;; esac
+GH
+chmod +x tbin/gh
+req receipt "$ts" https://github.com/acme/app/pull/1 https://github.com/acme/app/pull/2 https://example.com/notes > /dev/null
+req receipt "$tr" https://github.com/acme/app/pull/1 https://github.com/acme/app/pull/3 > /dev/null
+touch -t 202601010000 "director/requests/open/$tr.md"
+out=$(PATH=$T/tbin:$PATH req tidy)
+grep -qF 'dropped approval: - Old one — scope: R-0098' <<< "$out" || fail "tidy did not drop an approval of an earlier-closed request: $out"
+grep -qE 'Merge q and r|Release q' <<< "$out" && fail "tidy dropped a shared or revoke-only approval: $out"
+has director/dropped-approvals.md "- $(date +%F): - Old one"
+grep -qF "looks finished: $ts (2 receipts done): tidy-s" <<< "$out" || fail "tidy missed a request whose receipts are all done: $out"
+grep -qF "looks finished: $tr" <<< "$out" && fail "tidy called a request with an open PR finished: $out"
+grep -qF "mission ship: open requests untouched over 14 days: $tr" <<< "$out" || fail "tidy missed a stale mission: $out"
+grep -qF 'mission empty: no open request' <<< "$out" || fail "tidy missed a mission with no open request: $out"
+[[ -f director/requests/open/$ts.md && -f director/requests/open/$tr.md ]] || fail "tidy closed a request"
+out=$(PATH=$T/tbin:$PATH req tidy); grep -q 'dropped' <<< "$out" && fail "a second tidy dropped more: $out"
+
+# real approval shapes: the house "(date given, R-id)" parenthesis, "until revoked" with no colon, an until naming an open request
+c1=$(echo shape-1 | req new); c2=$(echo shape-2 | req new); c3=$(echo shape-3 | req new); c4=$(echo shape-4 | req new)
+for c in "$c1" "$c2" "$c3"; do req status "$c" "done" "x" > /dev/null; done
+echo posture | req new --mission security_posture > /dev/null
+cat > DIRECTOR.md <<EOF2
+## Standing approvals
+- Worker mode: auto (2026-12-01: "I did click auto-mode")
+- K1 house paren — scope: $c1 — until: the user revokes it (2026-12-03, R-0087)
+- K2 no colon — scope: $c2 — until revoked (2026-12-03, R-0087)
+- K2b no colon, no id — scope: $c2 — until revoked (2026-12-03)
+- K3 until-revoke + dated (2026-12-03): scope: $c3 until revoked
+- K4 until names an open request — scope: $c1 — until: $tr closes (2026-11-01)
+- K5 Bruno — scope: $c1 — until: Bruno revokes it (2026-11-24, widened to this through 2026-11-27; full history in director/DIRECTOR.md.bak-2026-12-03)
+- K6 operators rotate keys — until revoked (2026-12-03, R-0087)
+- D1 closes or revokes — scope: $c2 — until: $c2 closes or the user revokes it (2026-11-19).
+- D2 plain close — scope: $c3 — until: $c3 closes (2026-12-07: "yes")
+- D3 closing request — scope: $c4 — until: $c4 closes (2026-12-07)
+## Missions
+- security_posture (SEC-1): goal ...
+EOF2
+cp DIRECTOR.md "$T/shapes.md"; rm -f director/dropped-approvals.md
+out=$(PATH=$T/tbin:$PATH req tidy)
+[[ $(grep '^dropped approval: ' <<< "$out" | cut -c21-22 | tr -d '\n') == D1D2 ]] || fail "tidy should drop exactly D1 and D2 of the real shapes: $out"
+for s in K1 K2 K2b K3 K4 K5 K6 D3; do has DIRECTOR.md "- $s "; done
+grep -q 'mission security' <<< "$out" && fail "tidy cut a mission name at _: $out"
+# a log that can't be written leaves DIRECTOR.md as it was, under req tidy and under req status
+cp "$T/shapes.md" DIRECTOR.md; rm -f director/dropped-approvals.md; mkdir director/dropped-approvals.md
+PATH=$T/tbin:$PATH req tidy > /dev/null 2>&1 && fail "tidy succeeded with an unwritable log"
+cmp -s DIRECTOR.md "$T/shapes.md" || fail "tidy changed DIRECTOR.md with an unwritable log"
+req status "$c4" "done" "x" > /dev/null 2>&1 && fail "close succeeded with an unwritable log"
+has DIRECTOR.md '- D3 '
+rmdir director/dropped-approvals.md
+# the receipt lookups run without the store lock
+mkdir -p tbin2; cat > tbin2/gh <<GH
+#!/usr/bin/env bash
+[[ -d $T/director/requests/.lock ]] && echo locked >> "$T/lockseen"
+echo "PR merged 2026-12-01: x"
+GH
+chmod +x tbin2/gh; rm -f "$T/lockseen"
+PATH=$T/tbin2:$PATH req tidy > /dev/null
+[[ ! -f $T/lockseen ]] || fail "tidy held the store lock during receipt lookups"
+[[ ! -d director/requests/.lock ]] || fail "tidy left the lock behind"
+
 echo "all tests passed"
