@@ -782,13 +782,18 @@ GH
 chmod +x tbin/gh
 req receipt "$ts" https://github.com/acme/app/pull/1 https://github.com/acme/app/pull/2 https://example.com/notes > /dev/null
 req receipt "$tr" https://github.com/acme/app/pull/1 https://github.com/acme/app/pull/3 > /dev/null
-touch -t 202601010000 "director/requests/open/$tr.md"
+touch -t 202601010000 "director/requests/open/$tr.md" "director/requests/open/$ts.md"
+# a request touched in the last day is active: not listed as finished, however done its receipts look
+tn=$(echo tidy-n | req new); req receipt "$tn" https://github.com/acme/app/pull/1 > /dev/null
 out=$(PATH=$T/tbin:$PATH req tidy)
 grep -qF 'dropped approval: - Old one — scope: R-0098' <<< "$out" || fail "tidy did not drop an approval of an earlier-closed request: $out"
 grep -qE 'Merge q and r|Release q' <<< "$out" && fail "tidy dropped a shared or revoke-only approval: $out"
 has director/dropped-approvals.md "- $(date +%F): - Old one"
 grep -qF "looks finished: $ts (2 receipts done): tidy-s" <<< "$out" || fail "tidy missed a request whose receipts are all done: $out"
 grep -qF "looks finished: $tr" <<< "$out" && fail "tidy called a request with an open PR finished: $out"
+grep -qF "looks finished: $tn" <<< "$out" && fail "tidy listed a request touched in the last day: $out"
+touch -t 202601010000 "director/requests/open/$tn.md"
+PATH=$T/tbin:$PATH req tidy | grep -qF "looks finished: $tn (1 receipts done)" || fail "tidy missed a finished request once a day old"
 grep -qF "mission ship: open requests untouched over 14 days: $tr" <<< "$out" || fail "tidy missed a stale mission: $out"
 grep -qF 'mission empty: no open request' <<< "$out" || fail "tidy missed a mission with no open request: $out"
 [[ -f director/requests/open/$ts.md && -f director/requests/open/$tr.md ]] || fail "tidy closed a request"
@@ -829,11 +834,12 @@ rmdir director/dropped-approvals.md
 # the receipt lookups run without the store lock
 mkdir -p tbin2; cat > tbin2/gh <<GH
 #!/usr/bin/env bash
-[[ -d $T/director/requests/.lock ]] && echo locked >> "$T/lockseen"
+echo called >> "$T/ghcalls"; [[ -d $T/director/requests/.lock ]] && echo locked >> "$T/lockseen"
 echo "PR merged 2026-12-01: x"
 GH
-chmod +x tbin2/gh; rm -f "$T/lockseen"
+chmod +x tbin2/gh; rm -f "$T/lockseen" "$T/ghcalls"
 PATH=$T/tbin2:$PATH req tidy > /dev/null
+[[ -s $T/ghcalls ]] || fail "the lock test looked up no receipt"
 [[ ! -f $T/lockseen ]] || fail "tidy held the store lock during receipt lookups"
 [[ ! -d director/requests/.lock ]] || fail "tidy left the lock behind"
 

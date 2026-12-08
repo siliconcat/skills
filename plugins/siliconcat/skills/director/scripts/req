@@ -44,7 +44,7 @@ req check [ID...]                 live state of the receipts of open (or given) 
 req lint                          ledger size (lines and bytes), approvals for closed requests or past their date, role model, tools and emoji, git exclusion, stale requests
 req tidy                          drop standing approvals scoped only to closed requests (logged in director/dropped-approvals.md; done and dropped
                                   do this for their own request), then list what may be left open: missions with no open request or none
-                                  touched in 14 days, open requests whose receipts are all finished. Lists only; the user decides
+                                  touched in 14 days, open requests untouched for a day whose receipts are all finished. Lists only; the user decides
 EOF
 }
 
@@ -555,6 +555,9 @@ receipt_state() {
   echo "$out"
 }
 
+# a receipt state that means finished: PR merged or closed, run completed, Jira in a done status
+receipt_done() { [[ $1 =~ ^PR\ (merged|closed)|^run\ .*:\ completed|^Jira\ .*\(done\)$ ]]; }
+
 cmd_check() {
   local files=() id f u
   if [[ $# -gt 0 ]]; then for id in "$@"; do files+=("$(path_of "$id")"); done
@@ -604,7 +607,7 @@ drop_approvals() {
 
 # what may be left open, for the user to decide on (nothing is closed here):
 # missions in DIRECTOR.md with no open request or whose open requests are all untouched for over 14 days, and open
-# requests whose checked receipts are all finished (PR merged or closed, Jira in a done status, run completed)
+# requests untouched for a day whose checked receipts are all finished (PR merged or closed, Jira in a done status, run completed)
 dangling() {
   local ledger=$ROOT/DIRECTOR.md name f ids fresh u st n ok
   [[ -f $ledger ]] && while IFS= read -r name; do
@@ -617,17 +620,31 @@ dangling() {
     if [[ -z $ids ]]; then echo "mission $name: no open request"
     elif [[ $fresh == 0 ]]; then echo "mission $name: open requests untouched over 14 days:$ids"; fi
   done < <(perl -ne '$s = /^## Missions/ ? 1 : /^## / ? 0 : $s; next unless $s && /^[-*] +([^\s(:]+)/; (my $n = $1) =~ s/^[*_]+|[*_]+$//g; print "$n\n"' "$ledger")
-  for f in "$REQ"/open/R-*.md; do
-    [[ -f $f ]] || continue
+  # requests touched in the last day are active, not dangling: their receipts are not looked up. The others' receipts
+  # are looked up 8 at a time, each passed as "<index of the request> <url>" and returned as "<index> TAB <state>"; once
+  # one receipt of a request is unfinished, its remaining lookups are skipped, as the request can't be listed. Newest
+  # receipts go first: on a request still in progress, the unfinished ones are usually the latest
+  local files=() i j results stop
+  for f in "$REQ"/open/R-*.md; do [[ -f $f && -n $(find "$f" -mmin +1440) ]] && files+=("$f"); done
+  [[ ${#files[@]} -gt 0 ]] || return 0
+  stop=$(mktemp -d)
+  export -f receipt_state receipt_done
+  # shellcheck disable=SC2016  # the bash -c script expands its own variables
+  results=$(for i in "${!files[@]}"; do
+      awk '/^## Receipts$/{r=1; next} /^## /{r=0} r && /^- ./{l[n++] = substr($0, 3)} END {while (n) print l[--n]}' "${files[$i]}" | while IFS= read -r u; do printf '%s %s\0' "$i" "$u"; done
+    done | STOP=$stop xargs -0 -n 1 -P 8 bash -c 'i=${1%% *}; [[ -e $STOP/$i ]] && exit 0; st=$(receipt_state "${1#* }")
+      receipt_done "$st" || [[ $st == "not checked" ]] || touch "$STOP/$i"; printf "%s\t%s\n" "$i" "$st"' _)
+  for i in "${!files[@]}"; do
     n=0; ok=1
-    while IFS= read -r u; do
-      [[ -n $u ]] || continue
-      st=$(receipt_state "$u")
-      if [[ $st =~ ^PR\ (merged|closed)|^run\ .*:\ completed|^Jira\ .*\(done\)$ ]]; then n=$((n+1))
-      elif [[ $st != "not checked" ]]; then ok=0; break; fi
-    done < <(awk '/^## Receipts$/{r=1; next} /^## /{r=0} r && /^- /{print substr($0, 3)}' "$f")
+    [[ -e $stop/$i ]] && ok=0
+    while IFS=$'\t' read -r j st; do
+      [[ $j == "$i" ]] || continue
+      if receipt_done "$st"; then n=$((n+1)); elif [[ $st != "not checked" ]]; then ok=0; fi
+    done <<< "$results"
+    f=${files[$i]}
     [[ $ok == 1 && $n -gt 0 ]] && echo "looks finished: $(basename "$f" .md) ($n receipts done): $(awk '/^## Request$/{getline; print; exit}' "$f" | cut -c1-60)"
   done
+  rm -rf "${stop:?}"
   return 0
 }
 
