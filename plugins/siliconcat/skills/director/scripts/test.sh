@@ -625,7 +625,7 @@ echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo .
 rm "$H/proj/home/DIRECTOR.md"
 unset HC_TERMINAL_ID
 # herdr server backend: a tab of its own, a named agent, the brief as a prompt, the pane id in workers.tsv
-printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; esac\n' "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
+printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; "agent start") n=$(cat "%s/busy" 2>/dev/null || echo 0); if [ "$n" -gt 0 ]; then echo $((n-1)) > "%s/busy"; echo "agent_pane_busy: pane w1:p9 is not an available shell" >&2; exit 1; fi;; esac\n' "$H" "$H" "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
 hsw() { HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_WORKSPACE_ID=w1 hcw "$@"; }
 rm -f "$H/proj/home/director/workers.tsv" "$H/args"
 echo brief | HERDR_ENV=1 hcw "$H/proj/sub" b builder sonnet medium 2>/dev/null && fail "hc-worker used herdr without a pane id"
@@ -640,6 +640,17 @@ has "$H/herdr.log" "Report: $HOMEP/director/reports/R-0001-x.md"
 IFS=$'\t' read -r w_t w_name w_role w_cwd w_sid w_term w_dir < "$H/proj/home/director/workers.tsv"
 [[ $w_name == infra-builder-h && $w_term == w1:p9 && $w_dir == dir-sess-2 && $w_cwd == "$(cd "$H/proj/nerea" && pwd -P)" ]] || fail "workers.tsv herdr fields: $(cat "$H/proj/home/director/workers.tsv")"
 grep -qxF -- "$w_sid" "$H/herdr.log" || fail "herdr worker started with another session id than workers.tsv"
+# a new pane whose shell is not ready: agent start is retried; the pane closes only after the last failure
+rm -f "$H/herdr.log"; echo 2 > "$H/busy"
+echo brief | hsw "$H/proj/sub" busy1 builder sonnet medium 2>/dev/null || fail "hc-worker herdr gave up on a pane that was busy twice"
+[[ $(grep -c -x start "$H/herdr.log") == 3 ]] || fail "herdr agent start was not retried twice: $(tr '\n' ' ' < "$H/herdr.log")"
+grep -qx close "$H/herdr.log" && fail "hc-worker closed a pane it then started"
+rm -f "$H/herdr.log"; echo 99 > "$H/busy"
+HC_START_WAIT=2 hsw "$H/proj/sub" busy2 builder sonnet medium <<< brief 2>/dev/null && fail "hc-worker herdr started in a pane that stayed busy"
+[[ $(grep -c -x start "$H/herdr.log") == 3 ]] || fail "herdr agent start was not bounded by HC_START_WAIT: $(tr '\n' ' ' < "$H/herdr.log")"
+grep -qx prompt "$H/herdr.log" && fail "hc-worker prompted an agent that never started"
+[[ $(grep -c -x close "$H/herdr.log") == 1 && $(grep -n -x close "$H/herdr.log" | cut -d: -f1) -gt $(grep -n -x start "$H/herdr.log" | tail -n 1 | cut -d: -f1) ]] || fail "hc-worker did not close the busy pane once at the end: $(tr '\n' ' ' < "$H/herdr.log")"
+rm -f "$H/busy" "$H/herdr.log"
 echo brief | HC_TERMINAL_ID=t1 hsw "$H/proj/sub" builder-y builder sonnet medium || fail "hc-worker with both set"
 [[ -e $H/args ]] || fail "hc-worker did not pick hc when HC_TERMINAL_ID is set"
 # Worker env on herdr: sets become --env KEY=VALUE, unsets an empty value; a refusal calls no herdr
@@ -842,5 +853,34 @@ PATH=$T/tbin2:$PATH req tidy > /dev/null
 [[ -s $T/ghcalls ]] || fail "the lock test looked up no receipt"
 [[ ! -f $T/lockseen ]] || fail "tidy held the store lock during receipt lookups"
 [[ ! -d director/requests/.lock ]] || fail "tidy left the lock behind"
+
+# a lookup that hangs is cut off; a worker that dies makes tidy list nothing, not a wrong list; no stop dir is left behind
+mkdir -p tbin3 tmpd; cat > tbin3/gh <<'GH'
+#!/usr/bin/env bash
+case $3 in
+  */pull/9) exec sleep 30 ;;
+  */pull/8) p=$PPID; until [[ $(ps -o command= -p "$(ps -o ppid= -p "$p" | tr -d ' ')") == xargs* ]]; do p=$(ps -o ppid= -p "$p" | tr -d ' '); done; kill -9 "$p"; sleep 5 ;;
+  *) echo "PR merged 2026-12-01: x" ;;
+esac
+GH
+chmod +x tbin3/gh
+th=$(echo tidy-h | req new); req receipt "$th" https://github.com/acme/app/pull/9 > /dev/null
+touch -t 202601010000 "director/requests/open/$th.md"
+start=$SECONDS
+out=$(TMPDIR=$T/tmpd REQ_LOOKUP_TIMEOUT=1 PATH=$T/tbin3:$PATH req tidy 2>&1)
+(( SECONDS - start < 20 )) || fail "tidy waited for a hanging lookup"
+grep -qF "looks finished: $th" <<< "$out" && fail "tidy listed a request whose lookup timed out: $out"
+grep -qF "looks finished: $ts" <<< "$out" || fail "tidy missed a finished request next to a timed out one: $out"
+[[ -z $(ls tmpd) ]] || fail "tidy left its stop dir behind: $(ls tmpd)"
+td=$(echo tidy-d | req new); req receipt "$td" https://github.com/acme/app/pull/8 https://github.com/acme/app/pull/1 > /dev/null
+touch -t 202601010000 "director/requests/open/$td.md"
+out=$(TMPDIR=$T/tmpd REQ_LOOKUP_TIMEOUT=1 PATH=$T/tbin3:$PATH req tidy 2>&1)
+grep -q 'looks finished' <<< "$out" && fail "tidy listed requests after a lookup worker died: $out"
+grep -qF 'did not finish' <<< "$out" || fail "tidy did not say a lookup worker died: $out"
+req status "$td" done x > /dev/null
+TMPDIR=$T/tmpd REQ_LOOKUP_TIMEOUT=30 PATH=$T/tbin3:$PATH perl -e 'setpgrp; exec @ARGV' "$HERE/req" tidy > /dev/null 2>&1 &
+sleep 3; kill -INT -- "-$!"; wait "$!" 2>/dev/null || true; sleep 1
+[[ -z $(ls tmpd) ]] || fail "an interrupted tidy left its stop dir behind: $(ls tmpd)"
+req status "$th" done x > /dev/null
 
 echo "all tests passed"

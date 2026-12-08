@@ -541,14 +541,17 @@ cmd_open() {
 
 cmd_show() { cat "$(path_of "${1:?id}")"; }
 
+# run a command for at most REQ_LOOKUP_TIMEOUT seconds (20): perl is on every Mac, `timeout` is not
+limited() { perl -e 'alarm shift; exec @ARGV or exit 127' "${REQ_LOOKUP_TIMEOUT:-20}" "$@"; }
+
 receipt_state() {
   local u=$1 out
   if [[ $u =~ github\.com/([^/]+/[^/]+)/pull/([0-9]+) ]]; then
-    out=$(gh pr view "$u" --json state,mergedAt,title --jq '"PR \(.state | ascii_downcase)\(if .mergedAt then " " + (.mergedAt[:10]) else "" end): \(.title[:60])"' 2>&1) || out="PR lookup failed: ${out%%$'\n'*}"
+    out=$(limited gh pr view "$u" --json state,mergedAt,title --jq '"PR \(.state | ascii_downcase)\(if .mergedAt then " " + (.mergedAt[:10]) else "" end): \(.title[:60])"' 2>&1) || out="PR lookup failed: ${out%%$'\n'*}"
   elif [[ $u =~ github\.com/([^/]+/[^/]+)/actions/runs/([0-9]+) ]]; then
-    out=$(gh run view "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" --json status,conclusion,workflowName --jq '"run \(.workflowName): \(.status) \(.conclusion // "")"' 2>&1) || out="run lookup failed: ${out%%$'\n'*}"
+    out=$(limited gh run view "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" --json status,conclusion,workflowName --jq '"run \(.workflowName): \(.status) \(.conclusion // "")"' 2>&1) || out="run lookup failed: ${out%%$'\n'*}"
   elif [[ $u =~ (https://[^/]+\.atlassian\.net)/browse/([A-Z][A-Z0-9]+-[0-9]+) ]]; then
-    out=$(curl -s --netrc "${BASH_REMATCH[1]}/rest/api/3/issue/${BASH_REMATCH[2]}?fields=status" | jq -r '"Jira " + (.fields.status.name // ("lookup failed: " + ((.errorMessages // ["no status"]) | join("; ")))) + (if .fields.status.statusCategory.key == "done" then " (done)" else "" end)' 2>&1) || out="Jira lookup failed"
+    out=$(curl -s --max-time "${REQ_LOOKUP_TIMEOUT:-20}" --netrc "${BASH_REMATCH[1]}/rest/api/3/issue/${BASH_REMATCH[2]}?fields=status" | jq -r '"Jira " + (.fields.status.name // ("lookup failed: " + ((.errorMessages // ["no status"]) | join("; ")))) + (if .fields.status.statusCategory.key == "done" then " (done)" else "" end)' 2>&1) || out="Jira lookup failed"
   else
     out="not checked"
   fi
@@ -627,13 +630,14 @@ dangling() {
   local files=() i j results stop
   for f in "$REQ"/open/R-*.md; do [[ -f $f && -n $(find "$f" -mmin +1440) ]] && files+=("$f"); done
   [[ ${#files[@]} -gt 0 ]] || return 0
-  stop=$(mktemp -d)
-  export -f receipt_state receipt_done
+  stop=$(mktemp -d "${TMPDIR:-/tmp}/req-tidy.XXXXXX"); REQ_STOP=$stop
+  trap 'rm -rf "${REQ_STOP:?}"' EXIT; trap 'exit 130' INT TERM HUP
+  export -f limited receipt_state receipt_done
   # shellcheck disable=SC2016  # the bash -c script expands its own variables
   results=$(for i in "${!files[@]}"; do
       awk '/^## Receipts$/{r=1; next} /^## /{r=0} r && /^- ./{l[n++] = substr($0, 3)} END {while (n) print l[--n]}' "${files[$i]}" | while IFS= read -r u; do printf '%s %s\0' "$i" "$u"; done
     done | STOP=$stop xargs -0 -n 1 -P 8 bash -c 'i=${1%% *}; [[ -e $STOP/$i ]] && exit 0; st=$(receipt_state "${1#* }")
-      receipt_done "$st" || [[ $st == "not checked" ]] || touch "$STOP/$i"; printf "%s\t%s\n" "$i" "$st"' _)
+      receipt_done "$st" || [[ $st == "not checked" ]] || touch "$STOP/$i"; printf "%s\t%s\n" "$i" "$st"' _) || { rm -rf "${stop:?}"; echo "req: a receipt lookup did not finish; no request is listed as finished" >&2; return 0; }
   for i in "${!files[@]}"; do
     n=0; ok=1
     [[ -e $stop/$i ]] && ok=0
