@@ -397,3 +397,18 @@ test('a resumed director session shows the band without loading the skill again'
   expect(await ui.find({ type: 'Text', text: /Waiting on you \(3\)/ })).toBeDefined()
   await ui.unmount()
 })
+
+test('the band asks req for this session\'s asks only', async ($, on) => {
+  let cmd: string[] = []
+  on('process.run', (_: any, e: any) => {
+    cmd = e.command ?? e.argv ?? e.cmd
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('clock.now', () => ({ value: NOW }))
+  on('clock.every', () => new Promise(() => {}))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  session(on, 's-mine', { directorSessions: ['s-mine'] })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(cmd.join(' ')).toContain('asks --mine')
+  expect(cmd.at(-1)).toBe('s-mine')
+})

@@ -155,6 +155,22 @@ req ask "$aid" "${long:1}" --yes-no > /dev/null 2>&1 || fail "a 100 character ye
 req ask "$aid" "$long$long" > /dev/null 2>&1 || fail "a long open ask was refused"
 req ask "$aid" "second ask" > /dev/null
 [[ $(req asks | grep -c "	open\$") == 3 ]] || fail "a plain ask is not open-ended"
+# --done N or TEXT closes one ask; bare --done closes all; a miss is refused
+req ask "$aid" --done 9 > /dev/null 2>&1 && fail "--done with a number past the last ask was accepted"
+req ask "$aid" --done "no such ask" > /dev/null 2>&1 && fail "--done with unknown text was accepted"
+req ask "$aid" --done "second ask" --yes-no > /dev/null 2>&1 && fail "--done with --yes-no was accepted"
+n0=$(req asks | wc -l)
+req ask "$aid" --done "second ask" > /dev/null || fail "--done TEXT refused"
+(( $(req asks | wc -l) == n0 - 1 )) || fail "--done TEXT did not close exactly one ask"
+req asks | grep -q "second ask" && fail "--done TEXT closed another ask"
+first=$(req asks | head -1 | cut -f3)
+req ask "$aid" --done 1 > /dev/null || fail "--done 1 refused"
+req asks | grep -qF "$first" && fail "--done 1 did not close the first ask"
+(( $(req asks | wc -l) == n0 - 2 )) || fail "--done N closed more than one ask"
+req ask "$aid" "last" > /dev/null
+req ask "$aid" --done > /dev/null
+[[ -z $(req asks) ]] || fail "bare --done left an ask open"
+req ask "$aid" "kept for closing" > /dev/null
 req status "$aid" dropped "test" > /dev/null
 [[ -z $(req asks) ]] || fail "closing left an ask open"
 grep -q "^asks test - \[ \] not an ask\$" "director/requests/closed/$aid.md" || fail "closing touched request text"
@@ -268,6 +284,16 @@ req ask "$g" "pick a name" > /dev/null; req ask "$i" "merge it?" --yes-no > /dev
 out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req asks)
 grep -qE "^$g	[0-9TZ:-]+	\[orphaned\] pick a name	open\$" <<< "$out" || fail "an orphaned request's ask is not marked: $out"
 grep -qE "^$i	[0-9TZ:-]+	merge it\?	yes-no\$" <<< "$out" || fail "an idle request's ask changed: $out"
+# --mine: the viewer's own requests and orphaned ones, not another live session's
+m=$(echo "mine ask - [ ] x" | CLAUDE_CODE_SESSION_ID=sess-viewer req new)
+CLAUDE_CODE_SESSION_ID=sess-viewer req ask "$m" "my question" > /dev/null
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req asks --mine)
+grep -qE "^$m	[0-9TZ:-]+	my question	open\$" <<< "$out" || fail "--mine lost the session's own ask: $out"
+grep -qE "^$g	[0-9TZ:-]+	\[orphaned\] pick a name	open\$" <<< "$out" || fail "--mine lost an orphaned ask: $out"
+grep -q "^$i	" <<< "$out" && fail "--mine showed another live session's ask: $out"
+CLAUDE_CODE_SESSION_ID= req asks --mine > /dev/null 2>&1 && fail "--mine without a session id was accepted"
+req asks --bogus > /dev/null 2>&1 && fail "an unknown asks option was accepted"
+CLAUDE_CODE_SESSION_ID=sess-viewer req status "$m" dropped "test" > /dev/null
 out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req lint) && fail "lint passed with an orphaned request"
 grep -qF "$g is orphaned: its owner session sess-gon has been silent 3d and it has 1 open asks" <<< "$out" || fail "lint: $out"
 grep -qE "($i|$e|$b) is orphaned" <<< "$out" && fail "lint called a request of a running or recently ended session orphaned: $out"

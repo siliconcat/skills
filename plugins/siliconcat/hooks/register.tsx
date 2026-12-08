@@ -14,7 +14,14 @@ const DIRECTOR_SESSIONS = 'directorSessions'
 const KEPT_SESSIONS = 50
 
 // req (linked there by the skill) finds the project's request store from the session's directory and prints nothing outside one.
-const REQ_ASKS = ['bash', '-c', 'exec "$HOME/.local/share/director/bin/req" asks']
+// --mine: this session's requests and orphaned ones, not the other director sessions' sharing the folder.
+const reqAsks = (sessionId: string) => [
+  'bash',
+  '-c',
+  'CLAUDE_CODE_SESSION_ID="$1" exec "$HOME/.local/share/director/bin/req" asks --mine',
+  'bash',
+  sessionId,
+]
 const SHOWN = 5
 // A yes-no row is drawn whole, wrapped, so only a few of them go in the band.
 const MAX_YES_NO = 3
@@ -52,7 +59,7 @@ const sig = (a: Ask) => `${a.id}\t${a.since}\t${a.text.replace(/^\[orphaned\] /,
 
 async function fetchAsks($: EngineInterface): Promise<Ask[] | null> {
   try {
-    const { exitCode, stdout } = await $.process.run(REQ_ASKS, { timeoutMs: 5_000 })
+    const { exitCode, stdout } = await $.process.run(reqAsks(await $.session.id()), { timeoutMs: 5_000 })
     if (exitCode === 0) return parse(stdout)
   } catch {
     // a missing or slow req leaves the band empty rather than failing the turn
