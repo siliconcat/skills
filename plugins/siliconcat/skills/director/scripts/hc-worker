@@ -115,8 +115,16 @@ else
   tab=$(herdr tab create ${HERDR_WORKSPACE_ID:+--workspace "$HERDR_WORKSPACE_ID"} ${tab_env[@]+"${tab_env[@]}"} --label "$name" --cwd "$PWD" --no-focus) || exit 1
   term=$(jq -r '.result.root_pane.pane_id' <<< "$tab")
   # agent start names the agent for agent wait and read; the brief goes in as a prompt, since a shell line has a length limit.
-  { herdr agent start "$name" --kind claude --pane "$term" -- "${claude_args[@]}" >/dev/null &&
-    herdr agent prompt "$name" "$brief" >/dev/null; } || { herdr pane close "$term" >/dev/null 2>&1 || true; exit 1; }
+  # A pane just created is often not at its shell prompt yet and agent start answers "agent_pane_busy": herdr has no
+  # command that says the shell is ready, so retry that answer (and only it) for up to HC_START_WAIT seconds (15).
+  started=0; waited=0; err=
+  while :; do
+    err=$(herdr agent start "$name" --kind claude --pane "$term" -- "${claude_args[@]}" 2>&1 >/dev/null) && { started=1; break; }
+    [[ $err == *agent_pane_busy* && $waited -lt ${HC_START_WAIT:-15} ]] || break
+    sleep 1; waited=$((waited+1))
+  done
+  { [[ $started == 1 ]] && herdr agent prompt "$name" "$brief" >/dev/null; } ||
+    { [[ -z $err ]] || echo "hc-worker: $err" >&2; herdr pane close "$term" >/dev/null 2>&1 || true; exit 1; }
   # Right after the prompt the agent still reads idle, so a first agent wait would return at once: wait for it to start.
   # Sometimes the brief stays in the input box unsubmitted: press Enter once, then fail if it still has not started.
   if ! herdr agent wait "$name" --until working --until blocked --timeout 30000 >/dev/null 2>&1; then

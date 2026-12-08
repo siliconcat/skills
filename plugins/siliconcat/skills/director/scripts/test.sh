@@ -625,7 +625,7 @@ echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo .
 rm "$H/proj/home/DIRECTOR.md"
 unset HC_TERMINAL_ID
 # herdr server backend: a tab of its own, a named agent, the brief as a prompt, the pane id in workers.tsv
-printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; esac\n' "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
+printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; "agent start") n=$(cat "%s/busy" 2>/dev/null || echo 0); if [ "$n" -gt 0 ]; then echo $((n-1)) > "%s/busy"; echo "agent_pane_busy: pane w1:p9 is not an available shell" >&2; exit 1; fi;; esac\n' "$H" "$H" "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
 hsw() { HERDR_ENV=1 HERDR_PANE_ID=w1:p2 HERDR_WORKSPACE_ID=w1 hcw "$@"; }
 rm -f "$H/proj/home/director/workers.tsv" "$H/args"
 echo brief | HERDR_ENV=1 hcw "$H/proj/sub" b builder sonnet medium 2>/dev/null && fail "hc-worker used herdr without a pane id"
@@ -640,6 +640,17 @@ has "$H/herdr.log" "Report: $HOMEP/director/reports/R-0001-x.md"
 IFS=$'\t' read -r w_t w_name w_role w_cwd w_sid w_term w_dir < "$H/proj/home/director/workers.tsv"
 [[ $w_name == infra-builder-h && $w_term == w1:p9 && $w_dir == dir-sess-2 && $w_cwd == "$(cd "$H/proj/nerea" && pwd -P)" ]] || fail "workers.tsv herdr fields: $(cat "$H/proj/home/director/workers.tsv")"
 grep -qxF -- "$w_sid" "$H/herdr.log" || fail "herdr worker started with another session id than workers.tsv"
+# a new pane whose shell is not ready: agent start is retried; the pane closes only after the last failure
+rm -f "$H/herdr.log"; echo 2 > "$H/busy"
+echo brief | hsw "$H/proj/sub" busy1 builder sonnet medium 2>/dev/null || fail "hc-worker herdr gave up on a pane that was busy twice"
+[[ $(grep -c -x start "$H/herdr.log") == 3 ]] || fail "herdr agent start was not retried twice: $(tr '\n' ' ' < "$H/herdr.log")"
+grep -qx close "$H/herdr.log" && fail "hc-worker closed a pane it then started"
+rm -f "$H/herdr.log"; echo 99 > "$H/busy"
+HC_START_WAIT=2 hsw "$H/proj/sub" busy2 builder sonnet medium <<< brief 2>/dev/null && fail "hc-worker herdr started in a pane that stayed busy"
+[[ $(grep -c -x start "$H/herdr.log") == 3 ]] || fail "herdr agent start was not bounded by HC_START_WAIT: $(tr '\n' ' ' < "$H/herdr.log")"
+grep -qx prompt "$H/herdr.log" && fail "hc-worker prompted an agent that never started"
+[[ $(grep -c -x close "$H/herdr.log") == 1 && $(grep -n -x close "$H/herdr.log" | cut -d: -f1) -gt $(grep -n -x start "$H/herdr.log" | tail -n 1 | cut -d: -f1) ]] || fail "hc-worker did not close the busy pane once at the end: $(tr '\n' ' ' < "$H/herdr.log")"
+rm -f "$H/busy" "$H/herdr.log"
 echo brief | HC_TERMINAL_ID=t1 hsw "$H/proj/sub" builder-y builder sonnet medium || fail "hc-worker with both set"
 [[ -e $H/args ]] || fail "hc-worker did not pick hc when HC_TERMINAL_ID is set"
 # Worker env on herdr: sets become --env KEY=VALUE, unsets an empty value; a refusal calls no herdr
@@ -751,5 +762,125 @@ PATH=$K/bin:$PATH req worker "$ka2" --retire kw-a > /dev/null   # HC_TERMINAL_ID
 [[ ! -s $HC_CALLS ]] || fail "retire called hc outside Herdr"
 ka3=$(echo kill-a3 | req new); req worker "$ka3" kw-a > /dev/null
 HC_TERMINAL_ID=t9 PATH=$NOHC req worker "$ka3" --retire kw-a | grep -q 'retired: \[kw-a\]' || fail "retire failed with no hc on PATH"
+
+# closing drops the approvals scoped only to that request; req tidy drops those of requests closed earlier and lists dangling work
+cd "$T"
+tq=$(echo tidy-q | req new --mission ship); tr=$(echo tidy-r | req new --mission ship); ts=$(echo tidy-s | req new)
+cat > DIRECTOR.md <<EOF
+## Standing approvals
+- Merge q — scope: $tq — until: $tq closes (2026-11-01)
+- Merge q and r — scope: $tq, $tr — until: $tr closes (2026-11-01)
+- Release q — scope: $tq — until: the user revokes it (2026-11-01)
+- Old one — scope: R-0098 — until: R-0098 closes or the user revokes it (2026-11-01)
+- Publish Artifacts — scope: this workspace — until: the user revokes it (2020-01-01)
+## Missions
+- ship (PROJ-1): goal ...
+- **empty** (PROJ-2): goal ...
+EOF
+rm -f director/dropped-approvals.md
+out=$(req status "$tq" "done" "shipped")
+grep -qF "dropped approval: - Merge q — scope: $tq" <<< "$out" || fail "close did not drop its approval: $out"
+grep -qE 'Merge q and r|Release q|Old one' <<< "$out" && fail "close dropped a shared, revoke-only or other request's approval: $out"
+grep -qF 'Merge q —' DIRECTOR.md && fail "dropped approval still in DIRECTOR.md"
+for s in 'Merge q and r' 'Release q' 'Old one' 'Publish Artifacts' '## Missions'; do has DIRECTOR.md "$s"; done
+has director/dropped-approvals.md "- $(date +%F): - Merge q — scope: $tq"
+out=$(req lint || true)
+grep -qF "scoped to closed $tq runs until revoked: ask the user" <<< "$out" || fail "lint missed a revoke-only approval of a closed request: $out"
+mkdir -p tbin; cat > tbin/gh <<'GH'
+#!/usr/bin/env bash
+case $3 in */pull/1) echo "PR merged 2026-12-01: done one" ;; */pull/2) echo "PR closed: dropped" ;; *) echo "PR open: still going" ;; esac
+GH
+chmod +x tbin/gh
+req receipt "$ts" https://github.com/acme/app/pull/1 https://github.com/acme/app/pull/2 https://example.com/notes > /dev/null
+req receipt "$tr" https://github.com/acme/app/pull/1 https://github.com/acme/app/pull/3 > /dev/null
+touch -t 202601010000 "director/requests/open/$tr.md" "director/requests/open/$ts.md"
+# a request touched in the last day is active: not listed as finished, however done its receipts look
+tn=$(echo tidy-n | req new); req receipt "$tn" https://github.com/acme/app/pull/1 > /dev/null
+out=$(PATH=$T/tbin:$PATH req tidy)
+grep -qF 'dropped approval: - Old one — scope: R-0098' <<< "$out" || fail "tidy did not drop an approval of an earlier-closed request: $out"
+grep -qE 'Merge q and r|Release q' <<< "$out" && fail "tidy dropped a shared or revoke-only approval: $out"
+has director/dropped-approvals.md "- $(date +%F): - Old one"
+grep -qF "looks finished: $ts (2 receipts done): tidy-s" <<< "$out" || fail "tidy missed a request whose receipts are all done: $out"
+grep -qF "looks finished: $tr" <<< "$out" && fail "tidy called a request with an open PR finished: $out"
+grep -qF "looks finished: $tn" <<< "$out" && fail "tidy listed a request touched in the last day: $out"
+touch -t 202601010000 "director/requests/open/$tn.md"
+PATH=$T/tbin:$PATH req tidy | grep -qF "looks finished: $tn (1 receipts done)" || fail "tidy missed a finished request once a day old"
+grep -qF "mission ship: open requests untouched over 14 days: $tr" <<< "$out" || fail "tidy missed a stale mission: $out"
+grep -qF 'mission empty: no open request' <<< "$out" || fail "tidy missed a mission with no open request: $out"
+[[ -f director/requests/open/$ts.md && -f director/requests/open/$tr.md ]] || fail "tidy closed a request"
+out=$(PATH=$T/tbin:$PATH req tidy); grep -q 'dropped' <<< "$out" && fail "a second tidy dropped more: $out"
+
+# real approval shapes: the house "(date given, R-id)" parenthesis, "until revoked" with no colon, an until naming an open request
+c1=$(echo shape-1 | req new); c2=$(echo shape-2 | req new); c3=$(echo shape-3 | req new); c4=$(echo shape-4 | req new)
+for c in "$c1" "$c2" "$c3"; do req status "$c" "done" "x" > /dev/null; done
+echo posture | req new --mission security_posture > /dev/null
+cat > DIRECTOR.md <<EOF2
+## Standing approvals
+- Worker mode: auto (2026-12-01: "I did click auto-mode")
+- K1 house paren — scope: $c1 — until: the user revokes it (2026-12-03, R-0087)
+- K2 no colon — scope: $c2 — until revoked (2026-12-03, R-0087)
+- K2b no colon, no id — scope: $c2 — until revoked (2026-12-03)
+- K3 until-revoke + dated (2026-12-03): scope: $c3 until revoked
+- K4 until names an open request — scope: $c1 — until: $tr closes (2026-11-01)
+- K5 Bruno — scope: $c1 — until: Bruno revokes it (2026-11-24, widened to this through 2026-11-27; full history in director/DIRECTOR.md.bak-2026-12-03)
+- K6 operators rotate keys — until revoked (2026-12-03, R-0087)
+- D1 closes or revokes — scope: $c2 — until: $c2 closes or the user revokes it (2026-11-19).
+- D2 plain close — scope: $c3 — until: $c3 closes (2026-12-07: "yes")
+- D3 closing request — scope: $c4 — until: $c4 closes (2026-12-07)
+## Missions
+- security_posture (SEC-1): goal ...
+EOF2
+cp DIRECTOR.md "$T/shapes.md"; rm -f director/dropped-approvals.md
+out=$(PATH=$T/tbin:$PATH req tidy)
+[[ $(grep '^dropped approval: ' <<< "$out" | cut -c21-22 | tr -d '\n') == D1D2 ]] || fail "tidy should drop exactly D1 and D2 of the real shapes: $out"
+for s in K1 K2 K2b K3 K4 K5 K6 D3; do has DIRECTOR.md "- $s "; done
+grep -q 'mission security' <<< "$out" && fail "tidy cut a mission name at _: $out"
+# a log that can't be written leaves DIRECTOR.md as it was, under req tidy and under req status
+cp "$T/shapes.md" DIRECTOR.md; rm -f director/dropped-approvals.md; mkdir director/dropped-approvals.md
+PATH=$T/tbin:$PATH req tidy > /dev/null 2>&1 && fail "tidy succeeded with an unwritable log"
+cmp -s DIRECTOR.md "$T/shapes.md" || fail "tidy changed DIRECTOR.md with an unwritable log"
+req status "$c4" "done" "x" > /dev/null 2>&1 && fail "close succeeded with an unwritable log"
+has DIRECTOR.md '- D3 '
+rmdir director/dropped-approvals.md
+# the receipt lookups run without the store lock
+mkdir -p tbin2; cat > tbin2/gh <<GH
+#!/usr/bin/env bash
+echo called >> "$T/ghcalls"; [[ -d $T/director/requests/.lock ]] && echo locked >> "$T/lockseen"
+echo "PR merged 2026-12-01: x"
+GH
+chmod +x tbin2/gh; rm -f "$T/lockseen" "$T/ghcalls"
+PATH=$T/tbin2:$PATH req tidy > /dev/null
+[[ -s $T/ghcalls ]] || fail "the lock test looked up no receipt"
+[[ ! -f $T/lockseen ]] || fail "tidy held the store lock during receipt lookups"
+[[ ! -d director/requests/.lock ]] || fail "tidy left the lock behind"
+
+# a lookup that hangs is cut off; a worker that dies makes tidy list nothing, not a wrong list; no stop dir is left behind
+mkdir -p tbin3 tmpd; cat > tbin3/gh <<'GH'
+#!/usr/bin/env bash
+case $3 in
+  */pull/9) exec sleep 30 ;;
+  */pull/8) p=$PPID; until [[ $(ps -o command= -p "$(ps -o ppid= -p "$p" | tr -d ' ')") == xargs* ]]; do p=$(ps -o ppid= -p "$p" | tr -d ' '); done; kill -9 "$p"; sleep 5 ;;
+  *) echo "PR merged 2026-12-01: x" ;;
+esac
+GH
+chmod +x tbin3/gh
+th=$(echo tidy-h | req new); req receipt "$th" https://github.com/acme/app/pull/9 > /dev/null
+touch -t 202601010000 "director/requests/open/$th.md"
+start=$SECONDS
+out=$(TMPDIR=$T/tmpd REQ_LOOKUP_TIMEOUT=1 PATH=$T/tbin3:$PATH req tidy 2>&1)
+(( SECONDS - start < 20 )) || fail "tidy waited for a hanging lookup"
+grep -qF "looks finished: $th" <<< "$out" && fail "tidy listed a request whose lookup timed out: $out"
+grep -qF "looks finished: $ts" <<< "$out" || fail "tidy missed a finished request next to a timed out one: $out"
+[[ -z $(ls tmpd) ]] || fail "tidy left its stop dir behind: $(ls tmpd)"
+td=$(echo tidy-d | req new); req receipt "$td" https://github.com/acme/app/pull/8 https://github.com/acme/app/pull/1 > /dev/null
+touch -t 202601010000 "director/requests/open/$td.md"
+out=$(TMPDIR=$T/tmpd REQ_LOOKUP_TIMEOUT=1 PATH=$T/tbin3:$PATH req tidy 2>&1)
+grep -q 'looks finished' <<< "$out" && fail "tidy listed requests after a lookup worker died: $out"
+grep -qF 'did not finish' <<< "$out" || fail "tidy did not say a lookup worker died: $out"
+req status "$td" done x > /dev/null
+TMPDIR=$T/tmpd REQ_LOOKUP_TIMEOUT=30 PATH=$T/tbin3:$PATH perl -e 'setpgrp; exec @ARGV' "$HERE/req" tidy > /dev/null 2>&1 &
+sleep 3; kill -INT -- "-$!"; wait "$!" 2>/dev/null || true; sleep 1
+[[ -z $(ls tmpd) ]] || fail "an interrupted tidy left its stop dir behind: $(ls tmpd)"
+req status "$th" done x > /dev/null
 
 echo "all tests passed"

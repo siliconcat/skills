@@ -21,7 +21,7 @@ req adopt ID [--force]            make this session the owner of an open request
 req add ID                        addendum text on stdin, appended as said
 req status ID STATUS [--force] [OUTCOME]
                                   open|in-flight|blocked|done|dropped; done/dropped move to closed/,
-                                  refused while a worker is not retired unless --force
+                                  refused while a worker is not retired unless --force; drops the standing approvals scoped only to it
 req worker ID [--retire] NAME...  record the workers a request used, or mark them shut down (in Herdr --retire also kills their terminals)
 req receipt ID URL...             record links to PRs, runs, tickets
 req ask ID TEXT [--yes-no] | ID --done [N|TEXT]
@@ -42,6 +42,9 @@ req open                          one line per open request: mine, other:<sessio
 req show ID                       print a request
 req check [ID...]                 live state of the receipts of open (or given) requests
 req lint                          ledger size (lines and bytes), approvals for closed requests or past their date, role model, tools and emoji, git exclusion, stale requests
+req tidy                          drop standing approvals scoped only to closed requests (logged in director/dropped-approvals.md; done and dropped
+                                  do this for their own request), then list what may be left open: missions with no open request or none
+                                  touched in 14 days, open requests untouched for a day whose receipts are all finished. Lists only; the user decides
 EOF
 }
 
@@ -312,6 +315,7 @@ cmd_status() {
   [[ $st == done || $st == dropped ]] && dest=closed
   [[ $f == "$REQ/$dest/$id.md" ]] || mv "$f" "$REQ/$dest/$id.md"
   echo "$id $st ($dest)"
+  [[ $dest == open ]] || drop_approvals "$id" || die "$id is $st, but its approvals stay in DIRECTOR.md: could not write director/dropped-approvals.md"
 }
 
 list_front() { get_front "$1" "$2" | tr -d '[] '; }
@@ -537,19 +541,25 @@ cmd_open() {
 
 cmd_show() { cat "$(path_of "${1:?id}")"; }
 
+# run a command for at most REQ_LOOKUP_TIMEOUT seconds (20): perl is on every Mac, `timeout` is not
+limited() { perl -e 'alarm shift; exec @ARGV or exit 127' "${REQ_LOOKUP_TIMEOUT:-20}" "$@"; }
+
 receipt_state() {
   local u=$1 out
   if [[ $u =~ github\.com/([^/]+/[^/]+)/pull/([0-9]+) ]]; then
-    out=$(gh pr view "$u" --json state,mergedAt,title --jq '"PR \(.state | ascii_downcase)\(if .mergedAt then " " + (.mergedAt[:10]) else "" end): \(.title[:60])"' 2>&1) || out="PR lookup failed: ${out%%$'\n'*}"
+    out=$(limited gh pr view "$u" --json state,mergedAt,title --jq '"PR \(.state | ascii_downcase)\(if .mergedAt then " " + (.mergedAt[:10]) else "" end): \(.title[:60])"' 2>&1) || out="PR lookup failed: ${out%%$'\n'*}"
   elif [[ $u =~ github\.com/([^/]+/[^/]+)/actions/runs/([0-9]+) ]]; then
-    out=$(gh run view "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" --json status,conclusion,workflowName --jq '"run \(.workflowName): \(.status) \(.conclusion // "")"' 2>&1) || out="run lookup failed: ${out%%$'\n'*}"
+    out=$(limited gh run view "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" --json status,conclusion,workflowName --jq '"run \(.workflowName): \(.status) \(.conclusion // "")"' 2>&1) || out="run lookup failed: ${out%%$'\n'*}"
   elif [[ $u =~ (https://[^/]+\.atlassian\.net)/browse/([A-Z][A-Z0-9]+-[0-9]+) ]]; then
-    out=$(curl -s --netrc "${BASH_REMATCH[1]}/rest/api/3/issue/${BASH_REMATCH[2]}?fields=status" | jq -r '"Jira " + (.fields.status.name // ("lookup failed: " + ((.errorMessages // ["no status"]) | join("; "))))' 2>&1) || out="Jira lookup failed"
+    out=$(curl -s --max-time "${REQ_LOOKUP_TIMEOUT:-20}" --netrc "${BASH_REMATCH[1]}/rest/api/3/issue/${BASH_REMATCH[2]}?fields=status" | jq -r '"Jira " + (.fields.status.name // ("lookup failed: " + ((.errorMessages // ["no status"]) | join("; ")))) + (if .fields.status.statusCategory.key == "done" then " (done)" else "" end)' 2>&1) || out="Jira lookup failed"
   else
     out="not checked"
   fi
   echo "$out"
 }
+
+# a receipt state that means finished: PR merged or closed, run completed, Jira in a done status
+receipt_done() { [[ $1 =~ ^PR\ (merged|closed)|^run\ .*:\ completed|^Jira\ .*\(done\)$ ]]; }
 
 cmd_check() {
   local files=() id f u
@@ -564,6 +574,96 @@ cmd_check() {
   done
 }
 
+# standing approvals in a DIRECTOR.md, one per line: line number|request ids its scope names|its "until" date|"revoke"
+# when it runs until revoked|request ids its "until" names. The until clause runs from "until" (colon or not) after the
+# scope to the first "(", which holds when it was given: "until: the user revokes it (2026-12-03, R-0087)" is revoke-only,
+# "until: R-0006 closes or the user revokes it" is not
+approvals() {
+  perl -ne '$s = /^## Standing approvals/ ? 1 : /^## / ? 0 : $s; next unless $s && /^\s*[-*] /;
+    my $rest = /scope:(.*)/ ? $1 : ""; my ($scope, $ut) = $rest =~ /^(.*?)(?:\buntil\b:?(.*))?$/;
+    my @ids = ($scope // "") =~ /\bR-\d{4}\b/g; my ($u) = /\buntil\b:?\s*(\d{4}-\d\d-\d\d)/;
+    my ($head) = ($ut // "") =~ /^([^(]*)/; my @uids = $head =~ /\bR-\d{4}\b/g; my $rev = $head =~ /revok/i && !@uids ? "revoke" : "";
+    print "$.|@ids|", $u // "", "|$rev|@uids\n" if @ids || $u' "$1"
+}
+
+all_closed() { local id; for id in "$@"; do [[ -f $REQ/closed/$id.md ]] || return 1; done; }
+
+# remove from DIRECTOR.md the standing approvals whose scope and "until" name only closed requests (with ID: only those
+# whose scope names ID), except those that run until revoked; append each, dated, to director/dropped-approvals.md, then
+# print it. Fails, leaving DIRECTOR.md as it was, when the log can't be written.
+drop_approvals() {
+  local ledger=$ROOT/DIRECTOR.md only=${1:-} ln ids rev uids drop=" " lines
+  [[ -f $ledger ]] || return 0
+  while IFS='|' read -r ln ids _ rev uids; do
+    [[ -n $ids && -z $rev ]] || continue
+    [[ -z $only || " $ids " == *" $only "* ]] || continue
+    # shellcheck disable=SC2086
+    all_closed $ids $uids || continue
+    drop+="$ln "
+  done < <(approvals "$ledger")
+  [[ $drop != " " ]] || return 0
+  lines=$(DROP=$drop perl -ne 'print if index($ENV{DROP}, " $. ") >= 0' "$ledger") || return 1
+  printf '%s\n' "$lines" | sed "s/^/- $TODAY: /" >> "$ROOT/director/dropped-approvals.md" || return 1
+  DROP=$drop perl -i -ne 'print unless index($ENV{DROP}, " $. ") >= 0' "$ledger" || return 1
+  printf '%s\n' "$lines" | sed 's/^/dropped approval: /'
+}
+
+# what may be left open, for the user to decide on (nothing is closed here):
+# missions in DIRECTOR.md with no open request or whose open requests are all untouched for over 14 days, and open
+# requests untouched for a day whose checked receipts are all finished (PR merged or closed, Jira in a done status, run completed)
+dangling() {
+  local ledger=$ROOT/DIRECTOR.md name f ids fresh u st n ok
+  [[ -f $ledger ]] && while IFS= read -r name; do
+    ids=""; fresh=0
+    for f in "$REQ"/open/R-*.md; do
+      [[ -f $f && $(get_front "$f" mission) == "$name" ]] || continue
+      ids+=" $(basename "$f" .md)"
+      [[ -n $(find "$f" -mtime +14) ]] || fresh=1
+    done
+    if [[ -z $ids ]]; then echo "mission $name: no open request"
+    elif [[ $fresh == 0 ]]; then echo "mission $name: open requests untouched over 14 days:$ids"; fi
+  done < <(perl -ne '$s = /^## Missions/ ? 1 : /^## / ? 0 : $s; next unless $s && /^[-*] +([^\s(:]+)/; (my $n = $1) =~ s/^[*_]+|[*_]+$//g; print "$n\n"' "$ledger")
+  # requests touched in the last day are active, not dangling: their receipts are not looked up. The others' receipts
+  # are looked up 8 at a time, each passed as "<index of the request> <url>" and returned as "<index> TAB <state>"; once
+  # one receipt of a request is unfinished, its remaining lookups are skipped, as the request can't be listed. Newest
+  # receipts go first: on a request still in progress, the unfinished ones are usually the latest
+  local files=() i j results stop
+  for f in "$REQ"/open/R-*.md; do [[ -f $f && -n $(find "$f" -mmin +1440) ]] && files+=("$f"); done
+  [[ ${#files[@]} -gt 0 ]] || return 0
+  stop=$(mktemp -d "${TMPDIR:-/tmp}/req-tidy.XXXXXX"); REQ_STOP=$stop
+  trap 'rm -rf "${REQ_STOP:?}"' EXIT; trap 'exit 130' INT TERM HUP
+  export -f limited receipt_state receipt_done
+  # shellcheck disable=SC2016  # the bash -c script expands its own variables
+  results=$(for i in "${!files[@]}"; do
+      awk '/^## Receipts$/{r=1; next} /^## /{r=0} r && /^- ./{l[n++] = substr($0, 3)} END {while (n) print l[--n]}' "${files[$i]}" | while IFS= read -r u; do printf '%s %s\0' "$i" "$u"; done
+    done | STOP=$stop xargs -0 -n 1 -P 8 bash -c 'i=${1%% *}; [[ -e $STOP/$i ]] && exit 0; st=$(receipt_state "${1#* }")
+      receipt_done "$st" || [[ $st == "not checked" ]] || touch "$STOP/$i"; printf "%s\t%s\n" "$i" "$st"' _) || { rm -rf "${stop:?}"; echo "req: a receipt lookup did not finish; no request is listed as finished" >&2; return 0; }
+  for i in "${!files[@]}"; do
+    n=0; ok=1
+    [[ -e $stop/$i ]] && ok=0
+    while IFS=$'\t' read -r j st; do
+      [[ $j == "$i" ]] || continue
+      if receipt_done "$st"; then n=$((n+1)); elif [[ $st != "not checked" ]]; then ok=0; fi
+    done <<< "$results"
+    f=${files[$i]}
+    [[ $ok == 1 && $n -gt 0 ]] && echo "looks finished: $(basename "$f" .md) ($n receipts done): $(awk '/^## Request$/{getline; print; exit}' "$f" | cut -c1-60)"
+  done
+  rm -rf "${stop:?}"
+  return 0
+}
+
+cmd_tidy() {
+  [[ -d $REQ/open ]] || die "no store at $REQ; run 'req init' first"
+  local out more
+  lock
+  out=$(drop_approvals) || { [[ -z $out ]] || echo "$out"; die "could not write director/dropped-approvals.md: DIRECTOR.md left as it was"; }
+  # the receipt lookups below are slow and write nothing: release the lock (and its exit trap, which would free another
+  # req's lock) so other req calls do not wait on them
+  rmdir "$REQ/.lock"; trap - EXIT
+  more=$(dangling); out+=${out:+${more:+$'\n'}}$more
+  echo "${out:-nothing to tidy}"
+}
+
 cmd_lint() {
   local warn=0
   w() { echo "warn: $*"; warn=1; }
@@ -574,15 +674,16 @@ cmd_lint() {
     n=$(wc -c < "$ledger" | tr -d ' ')
     [[ $n -le 10240 ]] || w "DIRECTOR.md is $n bytes (budget 10 KB): prune or migrate"
     # standing approvals whose scope names only closed requests, or whose "until: YYYY-MM-DD" has passed
-    local ln ids until id shut
-    while IFS='|' read -r ln ids until; do
+    local ln ids until rev uids id shut
+    while IFS='|' read -r ln ids until rev uids; do
       shut=""
+      # shellcheck disable=SC2086
+      all_closed $uids || ids=""
       for id in $ids; do if [[ -f $REQ/closed/$id.md ]]; then shut+=" $id"; else shut=""; break; fi; done
-      [[ -n $shut ]] && w "DIRECTOR.md:$ln: a standing approval scoped to closed${shut}: drop it"
+      if [[ -n $shut && -n $rev ]]; then w "DIRECTOR.md:$ln: a standing approval scoped to closed${shut} runs until revoked: ask the user whether to drop it"
+      elif [[ -n $shut ]]; then w "DIRECTOR.md:$ln: a standing approval scoped to closed${shut}: drop it (req tidy)"; fi
       [[ -n $until && $until < $TODAY ]] && w "DIRECTOR.md:$ln: a standing approval ran until $until: drop it or renew it"
-    done < <(perl -ne '$s = /^## Standing approvals/ ? 1 : /^## / ? 0 : $s; next unless $s && /^\s*[-*] /;
-      my ($scope) = /scope:(.*?)(?:until:|$)/; my @ids = ($scope // "") =~ /\bR-\d{4}\b/g; my ($u) = /until:\s*(\d{4}-\d\d-\d\d)/;
-      print "$.|@ids|", $u // "", "\n" if @ids || $u' "$ledger")
+    done < <(approvals "$ledger")
     grep -qE '^## (In flight|Findings|Backlog)' "$ledger" && w "DIRECTOR.md has old-style ledger sections: migrate"
     grep -qiE '^[[:space:]]*([-*+]|[0-9]+[.)])?[[:space:]]*([*][*])?worker mode([*][*])?[[:space:]]*:' "$ledger" || w "DIRECTOR.md has no Worker mode line: ask the user which permission mode workers start in"
   else
@@ -662,6 +763,7 @@ case $cmd in
   show) cmd_show "$@" ;;
   check) cmd_check "$@" ;;
   lint) cmd_lint ;;
+  tidy) cmd_tidy ;;
   ""|-h|--help|help) usage ;;
   *) usage >&2; exit 2 ;;
 esac
