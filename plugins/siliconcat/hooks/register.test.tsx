@@ -389,6 +389,32 @@ test('loading the director skill keeps the session id, so a resumed session show
   expect(store.directorSessions).toEqual(['s-old', 's-dir'])
 })
 
+test('running the director skill\'s link script marks the session, as when skill.prompt is bypassed', async ($, on) => {
+  await engine($, on)
+  const store = session(on, 's-dir')
+  on('tool.call', () => ({ result: '' }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'bash ~/.claude/plugins/cache/siliconcat/siliconcat/0.20.0/skills/director/scripts/link' } as any)
+  expect(store.directorSessions).toEqual(['s-dir'])
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Waiting on you \(3\)/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a worker session, which runs req and other commands but not link, is not marked', async ($, on) => {
+  const runs = await engine($, on)
+  const store = session(on, 's-worker')
+  on('tool.call', () => ({ result: '' }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  for (const command of ['~/.local/share/director/bin/req asks', 'git link', 'ls scripts/linked'])
+    await $.tool.call({ tool: 'Bash', command } as any)
+  expect(store.directorSessions).toBeUndefined()
+  expect(runs()).toBe(0)
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Waiting on you/ })).toBe(undefined)
+  await ui.unmount()
+})
+
 test('a resumed director session shows the band without loading the skill again', async ($, on) => {
   await engine($, on)
   session(on, 's-dir', { directorSessions: ['s-dir'] })

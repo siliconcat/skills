@@ -88,6 +88,14 @@ async function directorSessions($: EngineInterface): Promise<string[]> {
   return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : []
 }
 
+async function markDirector($: EngineInterface): Promise<void> {
+  const id = await $.session.id()
+  const ids = await directorSessions($)
+  if (!ids.includes(id)) await $.store.set(DIRECTOR_SESSIONS, [...ids, id].slice(-KEPT_SESSIONS))
+  await update($, director, () => true)
+  await refresh($)
+}
+
 async function refresh($: EngineInterface, keepOnFailure = false): Promise<void> {
   if (!(await read($, director))) return
   const fetched = await fetchAsks($)
@@ -142,11 +150,7 @@ export const register: Register = on => {
   on('skill.prompt', async ($, e, next) => {
     const loaded = await next(e)
     if (e.pluginName === 'siliconcat' && /(^|:)director$/.test(e.skill)) {
-      const id = await $.session.id()
-      const ids = await directorSessions($)
-      if (!ids.includes(id)) await $.store.set(DIRECTOR_SESSIONS, [...ids, id].slice(-KEPT_SESSIONS))
-      await update($, director, () => true)
-      await refresh($)
+      await markDirector($)
     }
     return loaded
   }).catch(($, e, next) => next(e))
@@ -172,7 +176,9 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const ran = await next(e)
-    if (/\breq\b/.test(e.command)) await refresh($)
+    // A plugin above this one can answer skill.prompt first, so the skill's own first step (scripts/link) marks the session too. Workers never run it.
+    if (/\bscripts\/link(\s|$|;|&|\|)/.test(e.command)) await markDirector($)
+    else if (/\breq\b/.test(e.command)) await refresh($)
     return ran
   }).catch(($, e, next) => next(e))
 
