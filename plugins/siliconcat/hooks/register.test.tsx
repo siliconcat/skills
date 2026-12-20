@@ -389,31 +389,62 @@ test('loading the director skill keeps the session id, so a resumed session show
   expect(store.directorSessions).toEqual(['s-old', 's-dir'])
 })
 
-test('running the director skill\'s link script marks the session, as when skill.prompt is bypassed', async ($, on) => {
-  await engine($, on)
-  const store = session(on, 's-dir')
-  on('tool.call', () => ({ result: '' }))
+const LINK_OUT = 'director scripts: /Users/x/.local/share/director/bin -> /Users/x/p/skills/director/scripts\nHerdr pane w1:p2: read hc.md now\n'
+const LINK_SRC = 'echo "director scripts: $dest -> $here"\n  echo "link: $dest exists and is not a link; leaving it alone" >&2\n'
+
+// Runs one Bash call that answers with `stdout`, in a fresh session; returns the stored director sessions.
+async function bashRun($: any, on: any, command: string, stdout: string) {
+  const runs = await engine($, on)
+  const store = session(on, 's-x')
+  on('tool.call', () => ({ result: { stdout, stderr: '' } }))
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'bash ~/.claude/plugins/cache/siliconcat/siliconcat/0.20.0/skills/director/scripts/link' } as any)
-  expect(store.directorSessions).toEqual(['s-dir'])
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /Waiting on you \(3\)/ })).toBeDefined()
-  await ui.unmount()
+  await $.tool.call({ tool: 'Bash', command } as any)
+  return { store, runs }
+}
+
+const LINK_CALLS = [
+  'bash ~/.claude/plugins/cache/siliconcat/siliconcat/0.20.0/skills/director/scripts/link',
+  'cd /p/skills/director && scripts/link',
+  '"/Users/x/My Plugins/skills/director/scripts/link"',
+  "'/p/skills/director/scripts/link'",
+  '(cd /p/skills/director && scripts/link)',
+  '~/.local/share/director/bin/link',
+  '$HOME/.local/share/director/bin/link',
+]
+for (const command of LINK_CALLS)
+  test(`running link marks the session and the band shows: ${command}`, async ($, on) => {
+    const { store } = await bashRun($, on, command, LINK_OUT)
+    expect(store.directorSessions).toEqual(['s-x'])
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect(await ui.find({ type: 'Text', text: /Waiting on you \(3\)/ })).toBeDefined()
+    await ui.unmount()
+  })
+
+test('link leaving a newer copy in place still marks the session', async ($, on) => {
+  const { store } = await bashRun($, on, 'scripts/link', 'director scripts: /h/bin -> /c/0.21.0/scripts (0.21.0, newer than this copy\'s 0.20.1; left as is)\n')
+  expect(store.directorSessions).toEqual(['s-x'])
 })
 
-test('a worker session, which runs req and other commands but not link, is not marked', async ($, on) => {
-  const runs = await engine($, on)
-  const store = session(on, 's-worker')
-  on('tool.call', () => ({ result: '' }))
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  for (const command of ['~/.local/share/director/bin/req asks', 'git link', 'ls scripts/linked'])
-    await $.tool.call({ tool: 'Bash', command } as any)
-  expect(store.directorSessions).toBeUndefined()
-  expect(runs()).toBe(0)
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await ui.find({ type: 'Text', text: /Waiting on you/ })).toBe(undefined)
-  await ui.unmount()
-})
+// A worker (or anyone) that only reads, searches or names the script is not a director; neither is one that runs req.
+const NOT_LINK: [string, string][] = [
+  ['cat scripts/link', LINK_SRC],
+  ['grep foo scripts/link', LINK_SRC],
+  ['grep -n director scripts/link', '12:echo "director scripts: $dest -> $here"\n'],
+  ['git diff -- scripts/link', '+  echo "director scripts: $dest -> $here"\n'],
+  ['echo scripts/link', 'scripts/link\n'],
+  ['bash -n scripts/link', ''],
+  ['git commit -m "fix scripts/link handling"', '[main abc] fix scripts/link handling\n'],
+  ['~/.local/share/director/bin/req asks', ''],
+]
+for (const [command, stdout] of NOT_LINK)
+  test(`a session that does not run link is not marked: ${command}`, async ($, on) => {
+    const { store, runs } = await bashRun($, on, command, stdout)
+    expect(store.directorSessions).toBeUndefined()
+    expect(runs()).toBe(0)
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect(await ui.find({ type: 'Text', text: /Waiting on you/ })).toBe(undefined)
+    await ui.unmount()
+  })
 
 test('a resumed director session shows the band without loading the skill again', async ($, on) => {
   await engine($, on)

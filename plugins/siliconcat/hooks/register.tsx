@@ -12,6 +12,8 @@ const director = atom({ plugin: 'siliconcat', key: 'director' } as const, false)
 // Director session ids, in $.store so a resumed director session keeps its band.
 const DIRECTOR_SESSIONS = 'directorSessions'
 const KEPT_SESSIONS = 50
+// scripts/link ends by printing `director scripts: /abs/bin -> /abs/scripts`, whether it repointed the link or left a newer one
+const LINK_PRINTS = /^director scripts: \/.+ -> \//m
 
 // req (linked there by the skill) finds the project's request store from the session's directory and prints nothing outside one.
 // --mine: this session's requests and orphaned ones, not the other director sessions' sharing the folder.
@@ -176,8 +178,10 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const ran = await next(e)
-    // A plugin above this one can answer skill.prompt first, so the skill's own first step (scripts/link) marks the session too. Workers never run it.
-    if (/\bscripts\/link(\s|$|;|&|\|)/.test(e.command)) await markDirector($)
+    // A plugin above this one can answer skill.prompt first, so the skill's first step marks the session too. The command text can be
+    // quoted, in a subshell or reached through the bin link, so key on what link prints when it runs: a cat of its source has no such line.
+    const out = (ran as { result?: { stdout?: unknown } }).result?.stdout
+    if (typeof out === 'string' && LINK_PRINTS.test(out)) await markDirector($)
     else if (/\breq\b/.test(e.command)) await refresh($)
     return ran
   }).catch(($, e, next) => next(e))
