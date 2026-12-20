@@ -22,6 +22,17 @@ const reqAsks = (sessionId: string) => [
   'bash',
   sessionId,
 ]
+// A server worker's tab outlives its director. When the director quits, or /clear or /resume replaces the conversation, req retires the
+// workers that are finished and closes their tabs. Not `other` (a signal, a /tui restart: the session may go on) or `logout`.
+const RETIRE_ON = ['prompt_input_exit', 'clear', 'resume']
+// The exit gets 1.5 s for every hook, so req runs detached; it logs to director/retire-on-exit.log itself.
+const retireFinished = (sessionId: string) => [
+  'bash',
+  '-c',
+  'CLAUDE_CODE_SESSION_ID="$1" nohup "$HOME/.local/share/director/bin/req" retire-finished > /dev/null 2>&1 < /dev/null &',
+  'bash',
+  sessionId,
+]
 const SHOWN = 5
 // A yes-no row is drawn whole, wrapped, so only a few of them go in the band.
 const MAX_YES_NO = 3
@@ -138,6 +149,18 @@ export const register: Register = on => {
       await refresh($)
     }
     return loaded
+  }).catch(($, e, next) => next(e))
+
+  on('session.end', async ($, e, next) => {
+    try {
+      // only a director session in the Herdr server pays for the process
+      if (RETIRE_ON.includes(e.reason) && (await $.env.get('HERDR_ENV')) === '1' && (await directorSessions($)).includes(e.sessionId)) {
+        await $.process.run(retireFinished(e.sessionId), { timeoutMs: 1_000 })
+      }
+    } catch (err) {
+      $.ui.log(`siliconcat: retiring workers on exit failed: ${String(err)}`, { to: 'debug' })
+    }
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {

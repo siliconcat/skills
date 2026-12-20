@@ -23,6 +23,9 @@ req status ID STATUS [--force] [OUTCOME]
                                   open|in-flight|blocked|done|dropped; done/dropped move to closed/,
                                   refused while a worker is not retired unless --force; drops the standing approvals scoped only to it
 req worker ID [--retire] NAME...  record the workers a request used, or mark them shut down (in Herdr --retire also kills their terminals, or closes their tabs on the server)
+req retire-finished               in the Herdr server, retire this session's workers that are done or idle and close their tabs; the director's
+                                  SessionEnd hook runs it. Working or blocked workers, another session's and ones live on a request this
+                                  session does not own stay. Logs what it did to director/retire-on-exit.log
 req receipt ID URL...             record links to PRs, runs, tickets
 req ask ID TEXT [--yes-no] | ID --done [N|TEXT]
                                   record what you need from the user (--yes-no, up to 100 characters: a plain yes answers it), or that they
@@ -328,6 +331,17 @@ live_workers() {
   echo "$out"
 }
 
+# the herdr pane of this session's newest worker row of that name (empty when there is none)
+own_pane() { awk -F'\t' -v n="$1" -v s="${CLAUDE_CODE_SESSION_ID:-}" '$2 == n && $7 == s {p = $6} END {print p}' "$ROOT/director/workers.tsv" 2>/dev/null || true; }
+
+# close a server worker's tab: a pane already gone is fine, a failed close only warns
+close_pane() {
+  local err
+  if err=$(herdr pane close "$2" 2>&1); then echo "closed $1 ($2)"
+  elif [[ $err == *pane_not_found* ]]; then echo "$1 ($2) was already closed"
+  else echo "warning: could not close $1 ($2): herdr pane close failed" >&2; fi
+}
+
 cmd_worker() {
   local id=${1:?id}; shift
   local key=workers
@@ -353,11 +367,9 @@ cmd_worker() {
     # server: the pane id is in workers.tsv; the newest row of that name made by this session (names repeat across requests)
     for w in "$@"; do
       [[ $keep == *" $w "* ]] && continue
-      a=$(awk -F'\t' -v n="$w" -v s="$CLAUDE_CODE_SESSION_ID" '$2 == n && $7 == s {p = $6} END {print p}' "$ROOT/director/workers.tsv" 2>/dev/null || true)
+      a=$(own_pane "$w")
       [[ -n $a ]] || continue
-      if err=$(herdr pane close "$a" 2>&1); then echo "closed $w ($a)"
-      elif [[ $err == *pane_not_found* ]]; then echo "$w ($a) was already closed"
-      else echo "warning: could not close $w ($a): herdr pane close failed" >&2; fi
+      close_pane "$w" "$a"
     done
     return 0
   fi
@@ -369,6 +381,41 @@ cmd_worker() {
     if hc kill "$a" > /dev/null 2>&1; then echo "stopped $w ($a)"; else echo "warning: could not stop $w ($a): hc kill failed" >&2; fi
   done
   return 0
+}
+
+# The director's SessionEnd hook runs this: retire this session's workers that are done or idle in the server and close
+# their tabs. A working or blocked worker, one live on a request this session does not own, and another session's stay.
+retire_finished() {
+  local s=${CLAUDE_CODE_SESSION_ID:-} tsv=$ROOT/director/workers.tsv
+  [[ ${HERDR_ENV:-} == 1 && -z ${HC_TERMINAL_ID:-} && -n $s && -f $tsv ]] || return 0
+  grep -qF -- "$s" "$tsv" || return 0
+  command -v herdr > /dev/null && command -v jq > /dev/null || return 0
+  local agents name pane st g f mine other
+  agents=$(herdr agent list 2>&1) || { echo "warning: herdr agent list failed: $agents" >&2; return 1; }
+  while IFS=$'\t' read -r name pane; do
+    st=$(jq -r --arg p "$pane" 'first(.result.agents[]? | select(.pane_id == $p) | .agent_status) // empty' <<< "$agents")
+    [[ -n $st ]] || continue
+    [[ $st == done || $st == idle ]] || { echo "kept $name ($pane): $st"; continue; }
+    mine=(); other=0
+    for g in "$REQ"/open/R-*.md; do
+      [[ -f $g && " $(live_workers "$g") " == *" $name "* ]] || continue
+      if [[ $(get_front "$g" owner) == "$s" ]]; then mine+=("$(basename "$g" .md)"); else other=1; fi
+    done
+    [[ $other == 0 ]] || { echo "kept $name ($pane): live on a request another session owns"; continue; }
+    if [[ ${#mine[@]} -gt 0 ]]; then
+      # the last request to retire it closes the tab: cmd_worker keeps it while another open request lists it live
+      for f in "${mine[@]}"; do (cmd_worker "$f" --retire "$name") || echo "warning: could not retire $name on $f" >&2; done
+    else close_pane "$name" "$pane"; fi
+  done < <(awk -F'\t' -v s="$s" '$7 == s {p[$2] = $6} END {for (n in p) print n "\t" p[n]}' "$tsv" | sort)
+}
+
+cmd_retire_finished() {
+  local out rc=0
+  out=$(retire_finished 2>&1) || rc=$?
+  [[ $rc == 0 ]] || out+="${out:+$'\n'}req retire-finished failed ($rc)"
+  [[ -n $out ]] || return 0
+  printf '%s session %s\n%s\n' "$(date -u +%FT%TZ)" "${CLAUDE_CODE_SESSION_ID:0:8}" "$out" >> "$ROOT/director/retire-on-exit.log" 2>/dev/null || true
+  echo "$out"
 }
 
 cmd_receipt() {
@@ -765,6 +812,7 @@ case $cmd in
   adopt) cmd_adopt "$@" ;;
   status) cmd_status "$@" ;;
   worker) cmd_worker "$@" ;;
+  retire-finished) cmd_retire_finished ;;
   receipt) cmd_receipt "$@" ;;
   ask) cmd_ask "$@" ;;
   asks) cmd_asks "$@" ;;

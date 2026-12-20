@@ -412,3 +412,49 @@ test('the band asks req for this session\'s asks only', async ($, on) => {
   expect(cmd.join(' ')).toContain('asks --mine')
   expect(cmd.at(-1)).toBe('s-mine')
 })
+
+// Ends a session and returns the commands the exit hook ran; herdr says whether it is the server.
+async function ending($: any, on: any, { id, reason, herdr = '1', store = {} }: { id: string; reason: string; herdr?: string; store?: Record<string, unknown> }) {
+  const runs: string[][] = []
+  on('process.run', (_: any, e: any) => {
+    runs.push(e.argv)
+    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('env.get', (_: any, e: any) => ({ value: e.name === 'HERDR_ENV' ? herdr : undefined }))
+  on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
+  session(on, id, { directorSessions: ['s-dir'], ...store })
+  await $.session.end({ reason, sessionId: id, resume: { id } } as any)
+  return runs
+}
+
+for (const reason of ['prompt_input_exit', 'clear', 'resume']) {
+  test(`a director leaving the Herdr server (${reason}) runs req retire-finished, detached, for its own session`, async ($, on) => {
+    const runs = await ending($, on, { id: 's-dir', reason })
+    expect(runs.length).toBe(1)
+    expect(runs[0]?.join(' ')).toContain('retire-finished')
+    expect(runs[0]?.at(-1)).toBe('s-dir')
+    expect(runs[0]?.[2]).toMatch(/&$/)
+  })
+}
+
+const none: [string, { id: string; reason: string; herdr?: string }][] = [
+  ['is not a director', { id: 's-other', reason: 'prompt_input_exit' }],
+  ['is not in the Herdr server', { id: 's-dir', reason: 'prompt_input_exit', herdr: '' }],
+  ['ends with a signal or restart (other)', { id: 's-dir', reason: 'other' }],
+  ['ends with a logout', { id: 's-dir', reason: 'logout' }],
+]
+for (const [what, args] of none) {
+  test(`a session that ${what} runs nothing at exit`, async ($, on) => {
+    expect(await ending($, on, args)).toEqual([])
+  })
+}
+
+test('a req that cannot start does not break the exit', async ($, on) => {
+  on('env.get', () => ({ value: '1' }))
+  on('process.run', () => {
+    throw new Error('spawn failed')
+  })
+  on('session.end', (_: any, e: any) => ({ sessionId: e.sessionId }))
+  session(on, 's-dir', { directorSessions: ['s-dir'] })
+  expect(await $.session.end({ reason: 'prompt_input_exit', sessionId: 's-dir', resume: { id: 's-dir' } } as any)).toEqual({ sessionId: 's-dir' })
+})
