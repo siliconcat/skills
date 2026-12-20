@@ -22,7 +22,7 @@ req add ID                        addendum text on stdin, appended as said
 req status ID STATUS [--force] [OUTCOME]
                                   open|in-flight|blocked|done|dropped; done/dropped move to closed/,
                                   refused while a worker is not retired unless --force; drops the standing approvals scoped only to it
-req worker ID [--retire] NAME...  record the workers a request used, or mark them shut down (in Herdr --retire also kills their terminals)
+req worker ID [--retire] NAME...  record the workers a request used, or mark them shut down (in Herdr --retire also kills their terminals, or closes their tabs on the server)
 req receipt ID URL...             record links to PRs, runs, tickets
 req ask ID TEXT [--yes-no] | ID --done [N|TEXT]
                                   record what you need from the user (--yes-no, up to 100 characters: a plain yes answers it), or that they
@@ -349,6 +349,18 @@ cmd_worker() {
     for w in "$@"; do [[ " $(live_workers "$g") " == *" $w "* ]] && { echo "note: $w is still live on $(basename "$g" .md); keep it running"; keep+="$w "; }; done
   done
   # in Herdr, stop the worker's terminal too: only our own child, and not one another request still uses
+  if [[ -z ${HC_TERMINAL_ID:-} && ${HERDR_ENV:-} == 1 && -n ${CLAUDE_CODE_SESSION_ID:-} ]] && command -v herdr > /dev/null; then
+    # server: the pane id is in workers.tsv; the newest row of that name made by this session (names repeat across requests)
+    for w in "$@"; do
+      [[ $keep == *" $w "* ]] && continue
+      a=$(awk -F'\t' -v n="$w" -v s="$CLAUDE_CODE_SESSION_ID" '$2 == n && $7 == s {p = $6} END {print p}' "$ROOT/director/workers.tsv" 2>/dev/null || true)
+      [[ -n $a ]] || continue
+      if err=$(herdr pane close "$a" 2>&1); then echo "closed $w ($a)"
+      elif [[ $err == *pane_not_found* ]]; then echo "$w ($a) was already closed"
+      else echo "warning: could not close $w ($a): herdr pane close failed" >&2; fi
+    done
+    return 0
+  fi
   [[ -n ${HC_TERMINAL_ID:-} ]] && command -v hc > /dev/null || return 0
   for w in "$@"; do
     [[ $keep == *" $w "* ]] && continue
