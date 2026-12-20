@@ -57,6 +57,17 @@ has "$f" 'retired: [tracker, builder]'
 perl -ni -e 'print unless /^retired:/' director/requests/open/R-0002.md
 req worker R-0002 --retire builder > /dev/null
 has director/requests/open/R-0002.md 'retired: [builder]'
+# server: retire closes the worker's pane (this session's newest row), skips another session's and a live-elsewhere worker
+mkdir -p "$T/rbin"; printf '#!/bin/sh\necho "$@" >> "%s/rherdr.log"\ncase "$3" in w9:gone) echo "{\\"error\\":{\\"code\\":\\"pane_not_found\\"}}"; exit 1;; w9:bad) echo boom >&2; exit 1;; esac\n' "$T" > "$T/rbin/herdr"; chmod +x "$T/rbin/herdr"
+mkdir -p director; printf 't\tsrv\tbuilder\t/x\ts1\tw9:old\tsess-me\nt\tsrv\tbuilder\t/x\ts2\tw9:new\tsess-me\nt\tsrv\tbuilder\t/x\ts3\tw9:other\tsess-other\nt\tgone\tbuilder\t/x\ts4\tw9:gone\tsess-me\nt\tbad\tbuilder\t/x\ts5\tw9:bad\tsess-me\nt\tfor\tbuilder\t/x\ts6\tw9:foreign\tsess-other\n' >> director/workers.tsv
+req worker R-0001 srv gone bad for > /dev/null
+out=$(HERDR_ENV=1 CLAUDE_CODE_SESSION_ID=sess-me PATH=$T/rbin:$PATH req worker R-0001 --retire srv gone bad for 2>"$T/rerr")
+grep -q 'closed srv (w9:new)' <<< "$out" || fail "server retire did not close the newest own pane: $out"
+grep -q 'gone (w9:gone) was already closed' <<< "$out" || fail "gone pane not reported: $out"
+grep -q 'warning: could not close bad' "$T/rerr" || fail "failed close did not warn"
+grep -q 'w9:old\|w9:other\|w9:foreign' "$T/rherdr.log" && fail "closed a pane that is not ours or not the newest: $(cat "$T/rherdr.log")"
+grep -q 'for' <<< "$(grep closed <<< "$out")" && fail "closed a worker of another session"
+has "$f" 'retired: [tracker, builder, srv, gone, bad, for]'
 req status R-0001 done "Card PROJ-1 created" > /dev/null
 [[ -f director/requests/closed/R-0001.md && ! -f $f ]] || fail "done did not move to closed"
 has director/requests/closed/R-0001.md "$(date +%F): Card PROJ-1 created"
@@ -514,6 +525,10 @@ printf 'the brief\nline 2' | hcw "$H/proj/sub" builder-x builder sonnet high -- 
 has "$H/args" 'builder-x'; has "$H/args" 'director.role=builder'; has "$H/args" '--permission-mode'
 has "$H/args" "CLAUDE_CONFIG_DIR=$H/cfg"
 [[ $(tail -2 "$H/args") == $'the brief\nline 2' ]] || fail "brief not passed last: $(cat "$H/args")"
+ca() { sed -n '/^--agent$/,$p' "$H/args"; }  # claude's own arguments; hc run has a --name of its own
+[[ $(ca | grep -A1 -x -- '--name' | tail -1) == builder-x ]] || fail "hc-worker did not pass --name: $(cat "$H/args")"
+echo brief | hcw "$H/proj/sub" builder-y builder sonnet high -- --name custom || fail "hc-worker refused an explicit --name"
+[[ $(ca | grep -c -x -- '--name') == 1 && $(ca | grep -A1 -x -- '--name' | tail -1) == custom ]] || fail "explicit --name did not win: $(cat "$H/args")"
 # --repo: the worker starts in the other repo with its role; the report path must point home
 mkdir -p "$H/proj/home" "$H/proj/nerea/.claude/agents"; touch "$H/proj/nerea/.claude/agents/infra-builder.md"
 HOMEP=$(cd "$H/proj/home" && pwd -P)
@@ -635,6 +650,7 @@ echo brief | hsw "$H/other" b builder sonnet medium 2>/dev/null && fail "hc-work
 echo "Report: $HOMEP/director/reports/R-0001-x.md" | CLAUDE_CODE_SESSION_ID=dir-sess-2 hsw "$H/proj/home" --repo ../nerea infra-builder-h infra-builder sonnet medium -- --permission-mode auto > "$H/stdout" || fail "hc-worker herdr failed"
 [[ ! -e $H/args ]] || fail "hc-worker ran hc inside a herdr pane"
 grep -q '"pane_id":"w1:p9"' "$H/stdout" || fail "hc-worker herdr output: $(cat "$H/stdout")"
+[[ $(grep -A1 -x -- '--name' "$H/herdr.log" | tail -1) == infra-builder-h ]] || fail "herdr worker lacks --name"
 has "$H/herdr.log" 'infra-builder-h'; has "$H/herdr.log" '--no-focus'; has "$H/herdr.log" '--permission-mode'; has "$H/herdr.log" 'w1:p9'
 has "$H/herdr.log" "Report: $HOMEP/director/reports/R-0001-x.md"
 IFS=$'\t' read -r w_t w_name w_role w_cwd w_sid w_term w_dir < "$H/proj/home/director/workers.tsv"

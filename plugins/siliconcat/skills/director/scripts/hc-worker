@@ -97,7 +97,10 @@ if [[ -n $we ]]; then
     fi
   done <<< "$weout"
 fi
-claude_args=(--agent "$role" --model "$model" --effort "$effort" --session-id "$sid" ${mode_args[@]+"${mode_args[@]}"} "$@")
+# --name lists the worker in /resume by its name, not its brief's first line; a --name after -- wins.
+name_args=(--name "$name")
+for a in "$@"; do [[ $a == --name || $a == --name=* || $a == -n ]] && name_args=(); done
+claude_args=(--agent "$role" --model "$model" --effort "$effort" --session-id "$sid" ${name_args[@]+"${name_args[@]}"} ${mode_args[@]+"${mode_args[@]}"} "$@")
 if [[ $backend == hc ]]; then
   # hc starts the command outside the user's shell profile, so without this the worker lands on the default Claude profile.
   launch=(claude); [[ -n ${CLAUDE_CONFIG_DIR:-} ]] && launch=("CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" claude)

@@ -41,9 +41,11 @@ On the server, a brief can land in the worker's input without being submitted. `
 - Reuse for the **same thread**: the worker is still alive with its context, so give it the next job with `hc send <name> "<brief>"` (server: `herdr agent prompt <name> "<brief>"`, then `herdr agent wait <name> --until working --until blocked --timeout 30000` before the long wait) once it is `done`. The three-job limit and the cache note in section 4 still apply.
 - Workers spawn nobody, not even through `hc run`: a worker that needs help returns a staffing request.
 
+`hc-worker` starts every worker with `claude --name <worker name>`, so `/resume` lists it by name; a `--name` after `--` replaces it.
+
 ## Retire
 
-App: `req worker R-NNNN --retire <name>` does both: it records the retirement and runs `hc kill` on the worker's terminal (your own child only, and not a worker still live on another open request), printing `stopped <name> (<address>)`. Server: `herdr pane close <pane id>` (the id in `workers.tsv` or in `hc-worker`'s output; it removes the worker's tab), then `req worker R-NNNN --retire <name>`. Workers end when this session's `claude` exits (app) or when you close them (server), but not on `/clear` or `/compact`: retire the ones whose threads ended before resetting.
+App: `req worker R-NNNN --retire <name>` does both: it records the retirement and runs `hc kill` on the worker's terminal (your own child only, and not a worker still live on another open request), printing `stopped <name> (<address>)`. Server: the same command closes the worker's tab (`herdr pane close` on the pane id in `workers.tsv`; the newest row of that name whose last column is this session's id), printing `closed <name> (<pane id>)`, or `was already closed` when the pane is gone; a failed close warns and the retire still counts. Workers end when this session's `claude` exits (app) or when you close them (server), but not on `/clear` or `/compact`: retire the ones whose threads ended before resetting.
 
 ## What else changes
 
