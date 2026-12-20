@@ -12,6 +12,8 @@ const director = atom({ plugin: 'siliconcat', key: 'director' } as const, false)
 // Director session ids, in $.store so a resumed director session keeps its band.
 const DIRECTOR_SESSIONS = 'directorSessions'
 const KEPT_SESSIONS = 50
+// scripts/link ends by printing `director scripts: /abs/bin -> /abs/scripts`, whether it repointed the link or left a newer one
+const LINK_PRINTS = /^director scripts: \/.+ -> \//m
 
 // req (linked there by the skill) finds the project's request store from the session's directory and prints nothing outside one.
 // --mine: this session's requests and orphaned ones, not the other director sessions' sharing the folder.
@@ -88,6 +90,14 @@ async function directorSessions($: EngineInterface): Promise<string[]> {
   return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === 'string') : []
 }
 
+async function markDirector($: EngineInterface): Promise<void> {
+  const id = await $.session.id()
+  const ids = await directorSessions($)
+  if (!ids.includes(id)) await $.store.set(DIRECTOR_SESSIONS, [...ids, id].slice(-KEPT_SESSIONS))
+  await update($, director, () => true)
+  await refresh($)
+}
+
 async function refresh($: EngineInterface, keepOnFailure = false): Promise<void> {
   if (!(await read($, director))) return
   const fetched = await fetchAsks($)
@@ -142,11 +152,7 @@ export const register: Register = on => {
   on('skill.prompt', async ($, e, next) => {
     const loaded = await next(e)
     if (e.pluginName === 'siliconcat' && /(^|:)director$/.test(e.skill)) {
-      const id = await $.session.id()
-      const ids = await directorSessions($)
-      if (!ids.includes(id)) await $.store.set(DIRECTOR_SESSIONS, [...ids, id].slice(-KEPT_SESSIONS))
-      await update($, director, () => true)
-      await refresh($)
+      await markDirector($)
     }
     return loaded
   }).catch(($, e, next) => next(e))
@@ -172,7 +178,11 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const ran = await next(e)
-    if (/\breq\b/.test(e.command)) await refresh($)
+    // A plugin above this one can answer skill.prompt first, so the skill's first step marks the session too. The command text can be
+    // quoted, in a subshell or reached through the bin link, so key on what link prints when it runs: a cat of its source has no such line.
+    const out = (ran as { result?: { stdout?: unknown } }).result?.stdout
+    if (typeof out === 'string' && LINK_PRINTS.test(out)) await markDirector($)
+    else if (/\breq\b/.test(e.command)) await refresh($)
     return ran
   }).catch(($, e, next) => next(e))
 
