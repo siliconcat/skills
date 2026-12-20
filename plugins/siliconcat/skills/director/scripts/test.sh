@@ -899,4 +899,34 @@ sleep 3; kill -INT -- "-$!"; wait "$!" 2>/dev/null || true; sleep 1
 [[ -z $(ls tmpd) ]] || fail "an interrupted tidy left its stop dir behind: $(ls tmpd)"
 req status "$th" done x > /dev/null
 
+# retire-finished (the SessionEnd hook): this session's done/idle workers are retired and their panes closed; working, blocked,
+# live-on-another-session's-request and other sessions' workers stay; a session without workers does nothing
+mkdir -p "$T/xbin"
+printf '#!/bin/sh\necho "$@" >> "%s/xherdr.log"\n[ "$1 $2" = "agent list" ] && cat "%s/agents.json"\nexit 0\n' "$T" "$T" > "$T/xbin/herdr"; chmod +x "$T/xbin/herdr"
+agent() { printf '{"agent_status":"%s","pane_id":"%s"}' "$1" "$2"; }
+printf '{"result":{"agents":[%s]}}' "$(agent done w8:1),$(agent idle w8:2),$(agent working w8:3),$(agent blocked w8:4),$(agent done w8:5),$(agent done w8:6),$(agent done w8:8)" > "$T/agents.json"
+ra=$(echo a | CLAUDE_CODE_SESSION_ID=sess-d req new); rb=$(echo b | CLAUDE_CODE_SESSION_ID=sess-x req new)
+req worker "$ra" wdone widle wwork wblock wshared wgone > /dev/null
+req worker "$rb" wshared wforeign > /dev/null
+printf 't\twdone\tbuilder\t/x\ts\tw8:1\tsess-d\nt\twidle\tbuilder\t/x\ts\tw8:2\tsess-d\nt\twwork\tbuilder\t/x\ts\tw8:3\tsess-d\nt\twblock\tbuilder\t/x\ts\tw8:4\tsess-d\nt\twshared\tbuilder\t/x\ts\tw8:5\tsess-d\nt\twfree\tbuilder\t/x\ts\tw8:6\tsess-d\nt\twgone\tbuilder\t/x\ts\tw8:7\tsess-d\nt\twforeign\tbuilder\t/x\ts\tw8:8\tsess-x\n' >> director/workers.tsv
+rf() { HERDR_ENV=1 CLAUDE_CODE_SESSION_ID=$1 PATH=$T/xbin:$PATH req retire-finished; }
+out=$(rf sess-d)
+for p in w8:1 w8:2 w8:6; do grep -q "pane close $p" "$T/xherdr.log" || fail "finished worker's pane $p not closed: $(cat "$T/xherdr.log")"; done
+for p in w8:3 w8:4 w8:5 w8:7 w8:8; do grep -q "pane close $p" "$T/xherdr.log" && fail "closed pane $p, which must stay"; done
+has "director/requests/open/$ra.md" 'retired: [wdone, widle]'
+grep -q 'kept wwork (w8:3): working' <<< "$out" || fail "working worker not reported: $out"
+grep -q 'kept wblock (w8:4): blocked' <<< "$out" || fail "blocked worker not reported: $out"
+grep -q 'kept wshared (w8:5): live on a request another session owns' <<< "$out" || fail "shared worker not reported: $out"
+has director/retire-on-exit.log "session sess-d"; has director/retire-on-exit.log 'closed wfree (w8:6)'
+# no workers for the session, outside the server, or in the app: nothing runs and nothing is written
+: > "$T/xherdr.log"; l=$(wc -c < director/retire-on-exit.log)
+[[ -z $(rf sess-none) ]] || fail "a session without workers printed something"
+[[ -z $(CLAUDE_CODE_SESSION_ID=sess-d PATH=$T/xbin:$PATH req retire-finished) ]] || fail "ran outside the Herdr server"
+[[ -z $(HC_TERMINAL_ID=t1 rf sess-d) ]] || fail "ran in the Herdr app"
+[[ ! -s $T/xherdr.log && $(wc -c < director/retire-on-exit.log) == "$l" ]] || fail "a no-op called herdr or wrote the log: $(cat "$T/xherdr.log")"
+# a herdr that cannot list agents is logged and closes nothing
+printf '#!/bin/sh\necho down >&2\nexit 1\n' > "$T/xbin/herdr"
+rf sess-d > /dev/null 2>&1
+grep -q 'herdr agent list failed' director/retire-on-exit.log || fail "failed agent list not logged"
+
 echo "all tests passed"
