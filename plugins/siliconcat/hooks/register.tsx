@@ -22,7 +22,7 @@ const reqAsks = (sessionId: string) => [
   'bash',
   sessionId,
 ]
-// A server worker's tab outlives its director. When the director quits, or /clear or /resume replaces the conversation, req retires the
+// A server worker's tab outlives its director. When a director quits, or /clear or /resume replaces its conversation, req retires the
 // workers that are finished and closes their tabs. Not `other` (a signal, a /tui restart: the session may go on) or `logout`.
 const RETIRE_ON = ['prompt_input_exit', 'clear', 'resume']
 // The exit gets 1.5 s for every hook, so req runs detached; it logs to director/retire-on-exit.log itself.
@@ -153,8 +153,9 @@ export const register: Register = on => {
 
   on('session.end', async ($, e, next) => {
     try {
-      // only a director session in the Herdr server pays for the process
-      if (RETIRE_ON.includes(e.reason) && (await $.env.get('HERDR_ENV')) === '1' && (await directorSessions($)).includes(e.sessionId)) {
+      // Outside the Herdr server nothing runs; inside it, req finds this session has no workers and exits at once. The director skill's
+      // own hook cannot gate this: another plugin can answer skill.prompt first, and then no session is known as a director.
+      if (RETIRE_ON.includes(e.reason) && (await $.env.get('HERDR_ENV')) === '1') {
         await $.process.run(retireFinished(e.sessionId), { timeoutMs: 1_000 })
       }
     } catch (err) {

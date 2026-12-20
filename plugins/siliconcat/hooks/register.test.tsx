@@ -438,7 +438,6 @@ for (const reason of ['prompt_input_exit', 'clear', 'resume']) {
 }
 
 const none: [string, { id: string; reason: string; herdr?: string }][] = [
-  ['is not a director', { id: 's-other', reason: 'prompt_input_exit' }],
   ['is not in the Herdr server', { id: 's-dir', reason: 'prompt_input_exit', herdr: '' }],
   ['ends with a signal or restart (other)', { id: 's-dir', reason: 'other' }],
   ['ends with a logout', { id: 's-dir', reason: 'logout' }],
@@ -448,6 +447,12 @@ for (const [what, args] of none) {
     expect(await ending($, on, args)).toEqual([])
   })
 }
+
+test('a session in the server that is not a director only starts req, which finds no workers of its own', async ($, on) => {
+  const runs = await ending($, on, { id: 's-other', reason: 'prompt_input_exit' })
+  expect(runs.length).toBe(1)
+  expect(runs[0]?.at(-1)).toBe('s-other')
+})
 
 test('a req that cannot start does not break the exit', async ($, on) => {
   on('env.get', () => ({ value: '1' }))
