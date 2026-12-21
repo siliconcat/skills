@@ -14,9 +14,11 @@ A role carries knowledge, not just guardrails: where its area's code and docs li
 
 ### Default roles
 
-- **verifier**, always: separate from whoever builds.
+Roles that judge (verifier, auditor, budgeter, and any analyst or investigator) get `model: opus` and the template's `models:` line, so no job of theirs lands on a cheaper model by mistake.
+
+- **verifier** (opus), always: separate from whoever builds.
 - **tracker** (haiku), when the project tracks work in Jira or similar: tickets, comments, transitions, and queue intake (`queue.md`). Before it creates a ticket, it searches the tracker for one on the same problem (two or three key terms and their synonyms; open tickets and those closed recently; any assignee) and reports a match instead of creating a duplicate; if none matches, its report lists the searches.
-- **budgeter** (sonnet, read-only), unless the project spends nothing (no cloud, paid APIs, model calls or licences): a gate that estimates the monthly cost change of a proposal or diff from the current bill and the provider's pricing, names what it assumed, and flags anything over the threshold the hard rules set as its trigger.
+- **budgeter** (opus, read-only), unless the project spends nothing (no cloud, paid APIs, model calls or licences): a gate that estimates the monthly cost change of a proposal or diff from the current bill and the provider's pricing, names what it assumed, and flags anything over the threshold the hard rules set as its trigger.
 - **auditor** (opus, read-only), unless the project has no attack surface: a security gate for changes that touch auth, secrets, permissions (IAM, roles, policies), network exposure, personal data or new dependencies. It returns each finding with file:line, how it could be exploited and its severity, and works from code and read-only checks, never attacks on live systems.
 
 ## Migrate an old-style ledger
@@ -53,6 +55,7 @@ hooks:                       # every role that writes a report
         - type: command          # builders only: the skills named here must be loaded on a build job (`Job: build` in the brief)
           command: ~/.local/share/director/bin/skill-check <skill> [<skill>...]
 model: <haiku|sonnet|opus>
+models: opus fable claude-opus-* claude-fable-* gpt-*   # roles that judge only: the models it may run on; hc-worker refuses others
 ---
 
 Emoji: <one emoji, unique among the project's roles; 🎬 is the director's>

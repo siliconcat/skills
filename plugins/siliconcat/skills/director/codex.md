@@ -22,6 +22,7 @@ What a Codex role cannot carry, and what stands in for it:
 - **No `tools:` list.** Every subagent inherits the session's sandbox and approvals. A read-only role says so in its instructions ("read-only: no edits, no writes to any system"), and the verifier checks it was respected.
 - **No `maxTurns`.** The three-identical-failures rule in the template is the only stop; watch long runs in your status lines.
 - **No `isolation: worktree`.** Every role that touches git makes its own worktree, as the template's builder and verifier rules say.
+- **No `models:` check.** Only `hc-worker` enforces that line, and it starts Claude Code workers from `.claude/agents/`; this skill has no launcher for Codex workers. In Codex, pin `model` in the TOML of the roles that judge and never spawn them on a cheaper one. A project's own launcher that starts Codex workers from `.claude/agents/` role files must check the line itself (`gpt-*` in it is for those).
 - **No per-role hooks.** The report check goes in the project's `.codex/hooks.json` (below).
 
 ## Workers
@@ -30,7 +31,7 @@ What a Codex role cannot carry, and what stands in for it:
 - Subagents run in parallel up to `agents.max_concurrent_threads_per_session`; keep to the cap of four anyway.
 - The **same thread** reuse in `SKILL.md` applies only while the worker is still running: steer it with the next step. Once a Codex subagent has finished, the next job goes to a fresh worker, briefed with pointers to the finished one's report.
 - Retiring is closing its thread, then `req worker R-NNNN --retire <name>`.
-- Model and effort per job: section 4's table, read as cheapest, default and strongest model for the first three rows and the strongest with high effort for the last. Effort maps to `model_reasoning_effort`.
+- Model and effort per job: section 4's table, read as the cheapest model for the first row, the default for the second and the strongest for the rest. Effort maps to `model_reasoning_effort`.
 
 ## The report check
 

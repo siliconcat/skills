@@ -638,6 +638,32 @@ echo brief | hcw "$H/proj/home" we6 builder sonnet medium || fail "hc-worker ref
 echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" --repo ../nerea we7 infra-builder sonnet medium || fail "hc-worker --repo with a Worker env failed"
 [[ $(cat "$H/we-role") == infra-builder && $(cat "$H/we-cwd") == "$HOMEP" ]] || fail "--repo did not run the home Worker env from home: $(cat "$H/we-cwd")"
 rm "$H/proj/home/DIRECTOR.md"
+# models: in the role's frontmatter limits the models hc-worker starts it on; DIRECTOR_MECHANICAL=1 skips the check
+printf -- '---\nname: judge\nmodel: opus\nmodels: opus, claude-opus-* gpt-*   # sonnet is not listed\n---\nmodels: haiku\n' > "$H/proj/home/.claude/agents/judge.md"
+cp "$H/proj/home/.claude/agents/judge.md" "$H/proj/nerea/.claude/agents/judge.md"
+printf -- '---\nname: free\nmodel: opus\n---\nmodels: opus\n' > "$H/proj/home/.claude/agents/free.md"
+printf -- '---\nmodels:\n  - opus\n---\n' > "$H/proj/home/.claude/agents/blocklist.md"
+gate() { # gate <want rc> <hc-worker args>...: a refusal starts no terminal
+  local want=$1 rc=0; shift; rm -f "$H/args"
+  err=$(echo "Report: $HOMEP/director/reports/R-0001-x.md" | hcw "$H/proj/home" "$@" 2>&1 >/dev/null) || rc=$?
+  [[ $rc == "$want" ]] || fail "hc-worker $*: exit $rc, want $want: $err"
+  if [[ $want == 0 ]]; then [[ -e $H/args ]] || fail "hc-worker $* started nothing"; else [[ ! -e $H/args ]] || fail "hc ran for a refused model: $*"; fi
+}
+gate 2 mg1 judge sonnet medium
+[[ $err == *"judge role may not run on sonnet"*"opus, claude-opus-* gpt-*"*DIRECTOR_MECHANICAL=1* ]] || fail "unclear model refusal: $err"
+gate 2 mg2 judge haiku low
+gate 0 mg3 judge opus high
+gate 0 mg4 judge 'opus[1m]' high
+gate 0 mg5 judge claude-opus-9 high
+gate 0 mg6 judge gpt-9-codex high
+gate 2 mg7 judge opus high -- --model sonnet
+gate 2 mg8 judge opus high -- --model=sonnet
+DIRECTOR_MECHANICAL=1 gate 0 mg9 judge sonnet medium
+DIRECTOR_MECHANICAL=0 gate 2 mg10 judge sonnet medium
+gate 0 mg11 free haiku low
+gate 2 mg12 blocklist opus high
+gate 2 --repo ../nerea mg13 judge sonnet medium
+gate 0 --repo ../nerea mg14 judge opus high
 unset HC_TERMINAL_ID
 # herdr server backend: a tab of its own, a named agent, the brief as a prompt, the pane id in workers.tsv
 printf '#!/bin/sh\nprintf "%%s\\n" "--" "$@" >> "%s/herdr.log"\ncase "$1 $2" in "tab create") echo "{\\"result\\":{\\"tab\\":{\\"tab_id\\":\\"w1:t5\\"},\\"root_pane\\":{\\"pane_id\\":\\"w1:p9\\"}}}";; "agent start") n=$(cat "%s/busy" 2>/dev/null || echo 0); if [ "$n" -gt 0 ]; then echo $((n-1)) > "%s/busy"; echo "agent_pane_busy: pane w1:p9 is not an available shell" >&2; exit 1; fi;; esac\n' "$H" "$H" "$H" > "$H/bin/herdr"; chmod +x "$H/bin/herdr"
