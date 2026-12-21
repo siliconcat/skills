@@ -89,9 +89,12 @@ The role file's `model` is the default; set `model` and `effort` on each spawn f
 | Job | Model | Effort |
 |---|---|---|
 | Lookups, inventories, listings, summarising known output, ticket chores | `haiku` | `low` |
-| Normal investigation, well-specified implementation, routine verification | `sonnet` | `medium` |
-| Hard diagnosis, conflicting evidence, independent review of a risky change | `sonnet`; `opus` when the change is risky or a `sonnet` pass was inconclusive | `high` |
+| Well-specified implementation with tests, running given queries, reading logs | `sonnet` | `medium` |
+| Investigation that finds a cause or judges what data means, routine verification | `opus` | `medium` |
+| Hard diagnosis, conflicting evidence, independent review of a risky change | `opus` | `high` |
 | Design decisions, security judgements, ambiguous trade-offs, anything where a wrong answer is expensive | `opus` | `high` or `xhigh` |
+
+A role file's `models:` line lists the models the role may run on, as globs. `hc-worker` refuses any other, unless you set `DIRECTOR_MECHANICAL=1` because the job only runs given queries or reads logs. Nothing checks a subagent spawn (Agent tool): read the line and honour it yourself, with the same exception.
 
 Use `max` only when the user asks for it. A cheap model never makes an irreversible action safe; the hard rules still apply.
 

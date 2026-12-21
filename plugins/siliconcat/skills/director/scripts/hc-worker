@@ -5,7 +5,8 @@
 # The brief comes on stdin. --repo starts the worker in another repo, with that repo's own role,
 # CLAUDE.md and settings. It starts the worker in the mode of the `Worker mode:` line of the home project's DIRECTOR.md, if any,
 # and with the environment changes printed by the command its `Worker env:` line names, if any. It refuses, with exit 2, anything that would leave the worker waiting
-# at a prompt only the user can answer, so the director spawns a subagent or asks the user instead.
+# at a prompt only the user can answer, so the director spawns a subagent or asks the user instead, and a model
+# the role file's `models:` line does not list, unless DIRECTOR_MECHANICAL=1.
 # Each worker is appended to director/workers.tsv in the home project, tab-separated: time (UTC), name,
 # role, cwd, worker session id, terminal (hc terminal id, or herdr pane id), director session id (director-retro reads it).
 set -euo pipefail
@@ -34,6 +35,14 @@ else
   refuse "not in a Herdr terminal (neither HC_TERMINAL_ID nor HERDR_ENV=1 with HERDR_PANE_ID is set): spawn a subagent"
 fi
 [[ -f .claude/agents/$role.md ]] || refuse "no role file .claude/agents/$role.md in $PWD: run hc-worker from the project root, or pass --repo"
+# models: in the role's frontmatter lists the models it may run on (globs, on one line); no line, no check.
+if [[ ${DIRECTOR_MECHANICAL:-} != 1 ]] && allow=$(awk '/^---$/{n++; next} n==1 && sub(/^models:/, ""){sub(/[[:space:]]#.*/, ""); print; f=1; exit} END{exit !f}' ".claude/agents/$role.md"); then
+  for a in "$@"; do [[ $a == --model || $a == --model=* ]] && refuse "$role.md limits its models: give the model as the third argument, not after --"; done
+  read -ra globs <<< "${allow//,/ }"; ok=0
+  # [1m] only picks the context size
+  for g in ${globs[@]+"${globs[@]}"}; do [[ ${model%"[1m]"} == $g ]] && ok=1; done
+  [[ $ok == 1 ]] || refuse "the $role role may not run on $model: $role.md allows models:${allow:- (none)}. Pick one of those; only a job that just runs given queries or reads logs may use another, with DIRECTOR_MECHANICAL=1"
+fi
 
 # Claude Code asks once per folder whether to trust it; a trusted folder covers its subfolders.
 config=${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json
