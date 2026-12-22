@@ -20,6 +20,7 @@ printf '{ "hooks": {} }\n' > .codex/hooks.json
 
 req init > /dev/null
 git check-ignore -q DIRECTOR.md || fail "DIRECTOR.md not excluded"
+git check-ignore -q director/worktrees/x || fail "director/worktrees not excluded"
 git check-ignore -q .claude/agents/builder.md || fail "role file not excluded"
 git check-ignore -q .codex/agents/verifier.toml || fail "Codex role file not excluded"
 git check-ignore -q .codex/hooks.json || fail "Codex hooks not excluded"
@@ -422,56 +423,42 @@ grep -q 'unnamed: 1' <<< "$a" || fail "audit missed unnamed: $a"
 grep -q 'follow-ups to existing workers: 1' <<< "$a" || fail "audit missed follow-ups: $a"
 grep -q "repeated in briefs to verifier across requests (move to its role file): deploy/prod/values.yaml$" <<< "$a" || fail "audit missed repeated background: $a"
 
-# req prune. Its HOME holds the profiles it reads; the suite itself is the running session that the registry names.
-OLDHOME=$HOME; export HOME=$T/home; mkdir -p "$HOME"
-proj=$CLAUDE_CONFIG_DIR/projects; reg=$CLAUDE_CONFIG_DIR/sessions; mkdir -p "$proj/home" "$proj/foreign" "$reg"; rm -f "${reg:?}"/*.json
-g() { git -c user.email=t@t -c user.name=t "$@"; }
-runs() { printf '{"sessionId":"%s","pid":%s,"status":"idle"}\n' "$1" $$ > "${2:-$reg}/$1.json"; }  # SID [REGISTRY]: a running session
-runs suite
-old() { local d; for d in "$@"; do find "$d" -exec touch -h -t 202601010000 {} +; done; }
+# req prune: only clean, pushed, idle agent worktrees go
 P=$T/prune; git init -q --bare "$P/origin.git"; git init -q "$P/repo"; cd "$P/repo"
+g() { git -c user.email=t@t -c user.name=t "$@"; }
 g commit -q --allow-empty -m base; git remote add origin "$P/origin.git"; git push -q "$P/origin.git" HEAD:main 2>/dev/null; git fetch -q origin
-mkdir -p .claude/worktrees director/requests/open "$proj/home/sub-ended/subagents" "$proj/home/sub-live/subagents"; runs sub-live
-for n in pushed dirty unpushed recent live nobody; do
-  git worktree add -q -b "worktree-agent-$n" ".claude/worktrees/agent-$n" origin/main 2>/dev/null
-  case $n in live) s=sub-live ;; nobody) continue ;; *) s=sub-ended ;; esac
-  echo '{}' > "$proj/home/$s/subagents/agent-$n.jsonl"
-done
+mkdir -p .claude/worktrees director/requests/open
+for n in pushed dirty unpushed recent; do git worktree add -q -b "worktree-agent-$n" ".claude/worktrees/agent-$n" origin/main 2>/dev/null; done
 echo x > .claude/worktrees/agent-dirty/f
 (cd .claude/worktrees/agent-unpushed && g commit -q --allow-empty -m local)
-for n in pushed dirty unpushed live nobody; do old ".claude/worktrees/agent-$n"; done
+for n in pushed dirty unpushed; do find ".claude/worktrees/agent-$n" -exec touch -h -t 202601010000 {} +; done
 out=$(req prune)
 [[ ! -d .claude/worktrees/agent-pushed ]] || fail "prune kept a clean pushed worktree: $out"
 git show-ref -q refs/heads/worktree-agent-pushed && fail "prune left the branch of a removed worktree"
-for n in dirty unpushed recent live nobody; do [[ -d .claude/worktrees/agent-$n ]] || fail "prune removed $n: $out"; done
-grep -q 'agent-live: its session is open' <<< "$out" || fail "an open session's agent worktree not named: $out"
-grep -q 'pruned 1 worktrees and 0 scratch entries, kept 4; 1 more worktrees in these repos are not tied' <<< "$out" || fail "prune summary: $out"
+for n in dirty unpushed recent; do [[ -d .claude/worktrees/agent-$n ]] || fail "prune removed $n: $out"; done
+grep -q 'pruned 1 agent worktrees, kept 3' <<< "$out" || fail "prune summary: $out"
 
-# squash-merged worktrees in other repos, under the scratchpad a worker's transcript records
-cd "$T"; N=$(mktemp -d); trap 'rm -rf "${T:?}" "${N:?}"' EXIT; mkdir -p "$N/director/requests/open" "$N/director/requests/closed" "$N/director/reports"; touch "$N/DIRECTOR.md"
-snap() { printf '{"type":"attachment","timestamp":"2026-01-01T00:00:00Z","attachment":{"snapshot":{"scratchpadDirectory":"%s"}}}\n' "$2" >> "$proj/${3:-home}/$1.jsonl"; }  # SID DIR [PROJECT]
-row() { printf '2026-01-01T00:00:00Z\t%s\tbuilder\t/x\t%s\tp1\tdir-1\n' "$1" "$1" >> "$N/director/workers.tsv"; }
-big() { dd if=/dev/zero of="$1" bs=1048576 count=2 2>/dev/null; }
-pad() { local d=$T/claude-1/s/$1/scratchpad; mkdir -p "$d"; row "w-$1"; snap "w-$1" "$d"; echo "$d"; }  # NUMBER: the scratchpad of an ended worker w-NUMBER
+# squash-merged worktrees of another repo, in director/worktrees; one elsewhere is not looked at
+cd "$T"; N=$(mktemp -d); trap 'rm -rf "${T:?}" "${N:?}"' EXIT; mkdir -p "$N/director/requests/open"; touch "$N/DIRECTOR.md"; cd "$N"
 R=$T/other; git init -q --bare "$R-origin.git"; git init -q "$R"; git -C "$R" symbolic-ref HEAD refs/heads/main; cd "$R"
 echo a > a; echo b > b; g add a b; g commit -q -m base; git remote add origin "$R-origin.git"; git push -q "$R-origin.git" HEAD:main 2>/dev/null; git fetch -q origin
 git remote set-head origin main >/dev/null
-mine=$(pad 111); other=$T/claude-1/s/222/scratchpad; mkdir -p "$other"; snap w-foreign "$other" foreign
-# reading another session's scratchpad path does not make it this home's
-printf '{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"see %s/foreign"}}\n' "$other" >> "$proj/home/w-111.jsonl"
+mine=$N/director/worktrees; other=$T/scratch/wt; mkdir -p "$mine" "$other"
 for n in squash stale dirty; do git worktree add -q -b "t-$n" "$mine/$n" origin/main 2>/dev/null; done
 git worktree add -q -b t-foreign "$other/foreign" origin/main 2>/dev/null
 for n in squash stale dirty; do (cd "$mine/$n" && echo "$n" > "f-$n" && g add . && g commit -q -m "$n"); done
+(cd "$other/foreign" && echo x > a && g commit -qam foreign)
 # main squash-merges both, then changes the file of "stale" again
 echo squash > f-squash; echo stale > f-stale; g add f-squash f-stale; g commit -q -m "squash merge"
 echo later > f-stale; g commit -qam "later change"; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
-echo dirt > "$mine/dirty/zzz"; old "$mine" "$other"
+echo dirt > "$mine/dirty/zzz"
+find "$mine" "$other" -exec touch -h -t 202601010000 {} +; echo dirt > "$mine/dirty/zzz"
 cd "$N"; out=$(req prune)
 [[ ! -d $mine/squash ]] || fail "squash-merged worktree kept: $out"
 for d in "$mine/stale" "$mine/dirty" "$other/foreign"; do [[ -d $d ]] || fail "prune removed $d: $out"; done
-grep -q "pruned 1 worktrees and 0 scratch entries, kept 2; 1 more worktrees in these repos are not tied" <<< "$out" || fail "other-repo prune summary: $out"
+grep -q "foreign" <<< "$out" && fail "prune looked at a foreign worktree: $out"
+grep -q "pruned 1 agent worktrees, kept 2" <<< "$out" || fail "other-repo prune summary: $out"
 git -C "$R" show-ref -q refs/heads/t-squash || fail "prune deleted a branch in another repo"
-has director/prune.log "/squash"
 
 # non-ASCII and renamed files, apostrophe repo path, patch-id landing
 cd "$R"
@@ -484,7 +471,8 @@ echo b > b2; g add b2; g commit -q -m "b2 only"
 echo p > p-pid; g add p-pid; g commit -q -m "squash pid"; echo later > p-pid; g commit -qam "later pid"
 echo different > p-pidx; g add p-pidx; g commit -q -m "other pidx"; echo later > p-pidx; g commit -qam "later pidx"
 git push -q "$R-origin.git" HEAD:main; git fetch -q origin
-RA="$T/it's #1 repo"; git clone -q "$R" "$RA"; git -C "$RA" worktree add -q -b t-apos "$mine/apos" origin/main; old "$mine"
+find "$mine" -exec touch -h -t 202601010000 {} +
+RA="$T/it's #1 repo"; git clone -q "$R" "$RA"; git -C "$RA" worktree add -q -b t-apos "$mine/apos" origin/main; find "$mine/apos" -exec touch -h -t 202601010000 {} +
 cd "$N"; out=$(req prune)
 for n in uni ren pidx; do [[ -d $mine/$n ]] || fail "prune removed $n: $out"; done
 [[ ! -d $mine/pid ]] || fail "patch-id landed worktree kept: $out"
@@ -494,118 +482,80 @@ for n in uni ren pidx; do [[ -d $mine/$n ]] || fail "prune removed $n: $out"; do
 cd "$R"; printf 'p:\n  a: 1\n' > y.yaml; g add y.yaml; g commit -q -m y; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 git worktree add -q -b t-ws "$mine/ws" origin/main; (cd "$mine/ws" && printf 'p:\n  a: 1\nb: 2\n' > y.yaml && g commit -qam ws)
 printf 'p:\n  a: 1\n  b: 2\n' > y.yaml; g commit -qam nested; echo z > z; g add z; g commit -q -m z; echo zz > z; g commit -qam zz; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
-old "$mine"; cd "$N"; out=$(req prune); [[ -d $mine/ws ]] || fail "whitespace-only patch-id match removed: $out"
+find "$mine/ws" -exec touch -h -t 202601010000 {} +
+cd "$N"; out=$(req prune); [[ -d $mine/ws ]] || fail "whitespace-only patch-id match removed: $out"
 
-# worktrees outside a scratchpad are this home's when a session's command made that exact path in that repo, as git made it
-W=$T/spots; mkdir -p "$W"
-call() { # SID PROJECT COMMAND: a Bash call in $R from 10:00:00 to 10:00:05 UTC on 2026-01-02
-  jq -nc --arg c "$3" --arg d "$R" '{type:"assistant",timestamp:"2026-01-02T10:00:00.100Z",cwd:$d,message:{content:[{type:"tool_use",id:"t1",name:"Bash",input:{command:$c}}]}}' >> "$proj/$2/$1.jsonl"
-  jq -nc '{type:"user",timestamp:"2026-01-02T10:00:05.100Z",message:{content:[{type:"tool_result",tool_use_id:"t1",content:""}]}}' >> "$proj/$2/$1.jsonl"
-}
-spot() { # DIR HH:MM:SS [REPO] (UTC, 2026-01-02): a pushed, idle worktree that git made then
-  git -C "${3:-$R}" worktree add -q --detach "$1" origin/main; old "$1"
-  TZ=UTC touch -t "20260102${2:0:2}${2:3:2}.${2:6:2}" "$(git -C "$1" rev-parse --absolute-git-dir)/commondir"
-}
-for n in "$T/other-topic" "$R/.claude/worktrees/topic" "$W/sub" "$W/var" "$W/theirs/topic" "$W/loop" "$W/told" "$W/subst"; do spot "$n" 10:00:03; done
-row w-sib; call w-sib home 'git worktree add -q ../other-topic origin/main 2>&1 | tail -1; D=.claude/worktrees; git worktree add --detach "$D/topic"'
-mkdir -p "$proj/home/w-sib/subagents"; call w-sib/subagents/agent-a1 home "cd $W && git -C $R worktree add -b x $W/sub"
-row w-var; call w-var home "W=$W"$'\n'"git worktree add \"\${W}/var\" origin/main"
-# kept: another home made the same name elsewhere at the same moment, and that home's session is open
-call w-foreign foreign "git worktree add $W/theirs/topic"; runs w-foreign
-# kept: named but made at another time; the same path but another repo; a loop's path; a command that is only text; one
-# whose path a substitution gives
-spot "$W/late" 11:00:00; row w-late; call w-late home "git worktree add $W/late"
-spot "$W/repo2" 10:00:03 "$RA"; spot "$W/ra" 10:00:03 "$RA"; row w-repo2; call w-repo2 home "git worktree add $W/repo2; cd \"$RA\"; git worktree add $W/ra"
-row w-loop; call w-loop home "for n in loop; do git worktree add $W/\$n; done"
-row w-told; call w-told home "cat > brief <<'EOF'"$'\n'"git worktree add $W/told"$'\nEOF\n'"echo 'git worktree add $W/told'"
-row w-subst; call w-subst home "D=$W/subst; D=\$(pick); git worktree add \$D"
-out=$(req prune)
-for d in "$T/other-topic" "$R/.claude/worktrees/topic" "$W/sub" "$W/var" "$W/ra"; do [[ ! -d $d ]] || fail "worktree $d not tied to its session: $out"; done
-for d in theirs/topic late repo2 loop told subst; do [[ -d $W/$d ]] || fail "removed $d, which nothing proves is this home's: $out"; done
-rm -f "${reg:?}/w-foreign.json"
+# each guard of director/worktrees on its own: every worktree here is clean, pushed and old but for the one thing in its name
+git init -q "$N"; rm -rf "${mine:?}"; git -C "$R" worktree prune; mkdir "$mine"; old() { find "$@" -exec touch -h -t 202601010000 {} +; }
+printf '%s\n' node_modules/ '.env*' '*.md' /out/ > "$R/.gitignore"; echo 1 > "$R/p1"; g -C "$R" add .gitignore p1; g -C "$R" commit -qm ignore
+git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin
+add() { git -C "$R" worktree add -q --detach "$1" origin/main; }
+for n in free hidden locked rebase recent busy env note report repo unread café; do add "$mine/$n"; done
+mkdir -p "$mine/free/node_modules/x" "$mine/free/out" "$mine"/{note,report,repo,unread}/out
+touch "$mine"/free/node_modules/x/{.env,notes.md,report.html} "$mine/free/out/app.js" "$mine/env/.env.local" "$mine/note/out/notes.txt" "$mine/report/out/Report.html"
+echo changed > "$mine/hidden/a"; git -C "$mine/hidden" update-index --skip-worktree a
+git -C "$R" worktree lock "$mine/locked"; mkdir "$(git -C "$mine/rebase" rev-parse --absolute-git-dir)/rebase-merge"
+git init -q "$mine/repo/out/r"; cp -R "$mine/free" "$mine/copy"; git clone -q "$R" "$mine/clone"; mkdir "$mine/plain"
+add "$other/linked"; ln -s "$other/linked" "$mine/link"; mkdir "$mine/broken"; echo "gitdir: $T/nowhere" > "$mine/broken/.git"
+old "$mine" "$other"; chmod 000 "$mine/unread/out"; touch "$mine/recent/a"
+(cd "$mine/busy" && exec sleep 300) & busy=$!
+out=$(req prune); kill "$busy"; chmod 755 "$mine/unread/out" || fail "prune removed unread: $out"
+[[ ! -e $mine/free ]] || fail "prune kept a worktree whose only ignored files are a build and node_modules: $out"
+while IFS='|' read -r n why; do
+  [[ -d $mine/$n ]] || fail "prune removed $n: $out"
+  grep -q "/$n: .*$why" <<< "$out" || fail "$n not kept for '$why': $out"
+done <<'EOF2'
+hidden|hidden from git status
+locked|locked
+rebase|rebase-merge
+recent|last hour
+busy|a process uses it
+env|ignored .env.local
+note|ignored out/notes.txt
+report|ignored out/Report.html
+repo|ignored out/r/
+unread|not all readable
+café|unusual characters
+copy|not a linked worktree
+clone|not a linked worktree
+plain|not a linked worktree
+link|not a linked worktree
+broken|git can't read it
+EOF2
+[[ -d $other/linked ]] || fail "prune followed a symlink out of director/worktrees"
 
-# a running process, and ignored files that may be work, keep a worktree: also inside folders a build writes
-spots=(busy-é locked env notes benv bdata bnote modenv built same)
-printf '%s\n' '.env*' notes/ node_modules/ build/ > "$R/.git/info/exclude"; row w-ign; echo K=2 > "$R/.env"
-for n in "${spots[@]}"; do git -C "$R" worktree add -q --detach "$W/$n" origin/main; mkdir -p "$W/$n"/{build,node_modules/dep}; done
-echo K=1 > "$W/env/.env.local"; mkdir "$W/notes/notes"; echo n > "$W/notes/notes/a"; echo K=2 > "$W/same/.env"
-echo K=1 > "$W/benv/build/.env"; echo 1,2 > "$W/bdata/build/unique.csv"; echo n > "$W/bnote/build/findings.md"; echo K=1 > "$W/modenv/node_modules/.env"
-echo j > "$W/built/build/x.js"; echo j > "$W/built/node_modules/dep/README.md"
-c=""; for n in "${spots[@]}"; do c+="git worktree add $W/$n; "; TZ=UTC touch -t 202601021000.03 "$(git -C "$W/$n" rev-parse --absolute-git-dir)/commondir"; old "$W/$n"; done; call w-ign home "$c"
-git -C "$R" worktree lock "$W/locked"
-(cd "$W/busy-é" && exec sleep 120) & busy=$!
-until [[ $(req prune --dry-run) == *": a running process uses it"* ]]; do kill -0 $busy || fail "never saw the running process"; done
-out=$(req prune --dry-run); [[ -d $W/built && $out == *"would remove "*"/built"* && $out == *"dry run: pruned 2 "* ]] || fail "dry run: $out"
-# an lsof that fails, or warns, after printing part of the list prunes nothing
-mkdir -p "$T/lsofbin"
-for how in 'exit 1' 'echo "lsof: WARNING" >&2'; do
-  printf '#!/bin/sh\necho n/irrelevant\n%s\n' "$how" > "$T/lsofbin/lsof"; chmod +x "$T/lsofbin/lsof"
-  out=$(PATH=$T/lsofbin:$PATH req prune 2>&1) && fail "pruned with a partial process list ($how): $out"
-  [[ $out == *"nothing pruned"* && -d $W/built ]] || fail "partial process list ($how): $out"
+# a check that fails, even after partial output, keeps the worktree; a failed process listing stops the prune
+rm -rf "${mine:?}"; git -C "$R" worktree prune; mkdir "$mine"; add "$mine/free"; add "$mine/part"
+(cd "$mine/part" && echo 2 > p1 && echo 2 > p2 && g add . && g commit -qm part); echo 2 > "$R/p1"; g -C "$R" commit -qam "p1 only"
+git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin; old "$mine"
+mkdir "$T/shim"; real=$(command -v git)
+cat > "$T/shim/git" <<EOF2
+#!/bin/bash
+[[ " \$* " == *" \$FAULT "* ]] || exec "$real" "\$@"
+case \$FAULT in --name-only) printf 'p1\\0' ;; 'branch -r'|rev-parse|'worktree list') "$real" "\$@" ;; esac
+exit 1
+EOF2
+chmod +x "$T/shim/git"
+for x in rev-parse 'worktree list' status 'ls-files -v' 'branch -r' 'ls-files -o' 'worktree remove'; do
+  out=$(FAULT=$x PATH="$T/shim:$PATH" req prune 2>&1) || fail "prune stopped when git $x failed: $out"
+  [[ -d $mine/free && -d $mine/part ]] || fail "prune removed a worktree when git $x failed: $out"
 done
-out=$(req prune); kill $busy; wait $busy 2>/dev/null || true
-for n in busy-é locked env notes benv bdata bnote modenv; do [[ -d $W/$n ]] || fail "prune removed $n: $out"; done
-for n in built same; do [[ ! -d $W/$n ]] || fail "prune kept $n: $out"; done
-grep -q "/benv: ignored file build/.env may be someone's work" <<< "$out" || fail "ignored file not named: $out"
+for x in 'lsof -nP -Fpn; exit 1' 'echo "lsof: WARNING: partial" >&2; lsof -nP -Fpn' 'echo p1' 'exit 0'; do
+  printf '#!/bin/bash\nPATH=%q\n%s\n' "$PATH" "$x" > "$T/shim/lsof"; chmod +x "$T/shim/lsof"
+  out=$(FAULT=none PATH="$T/shim:$PATH" req prune 2>&1) && fail "prune went on after lsof: $x: $out"
+  grep -q 'nothing pruned' <<< "$out" && [[ -d $mine/free ]] || fail "lsof: $x: $out"
+done; rm "$T/shim/lsof"
+mv "$mine" "$T/moved"; ln -s "$T/moved" "$mine"; out=$(req prune); [[ -d $T/moved/free ]] && grep -q 'behind a symlink' <<< "$out" || fail "prune went through a symlink: $out"
+rm "$mine"; mv "$T/moved" "$mine"; out=$(FAULT=--name-only PATH="$T/shim:$PATH" req prune)
+[[ ! -d $mine/free && -d $mine/part ]] || fail "only the pushed worktree can go when the list of changed files is cut short: $out"
 
-# a scratchpad is judged whole: seven quiet days, and nobody using it
-days() { perl -e 'my $t = time - shift() * 86400; utime $t, $t, @ARGV or die' "$@"; }
-data=$(pad 301); mkdir "$data/deep"; for n in measurements.csv shot.png deep/new; do big "$data/$n"; done; echo q > "$data/query.sql"
-old "$data"; days 6 "$data/deep/new"
-out=$(req prune); [[ -f $data/measurements.csv ]] || fail "cleared a scratchpad with a file from 6 days ago: $out"
-grep -q '^kept s/301/scratchpad: changed in the last 7 days$' <<< "$out" || fail "recent scratchpad not named, or named by a path that would keep it: $out"
-days 8 "$data/deep/new"
-kept() { [[ -f $data/measurements.csv ]] || fail "cleared a scratchpad although $1: $2"; grep -q "^kept s/301/scratchpad: $3" <<< "$2" || fail "reason for $1: $2"; }
-# an open request that used it: through its worker, its owner, its own text, or a report of it
-req_file() { printf -- '---\nid: R-0001\nowner: %s\nworkers: [%s]\n---\n%s\n' "$1" "$2" "$3" > director/requests/open/R-0001.md; }
-req_file someone 'x, w-301, y' ''; kept "its worker's request is open" "$(req prune)" 'R-0001 is open'
-req_file w-301 '' ''; kept "its owner's request is open" "$(req prune)" 'R-0001 is open'
-req_file someone '' "data in $data/shot.png"; kept "an open request names it" "$(req prune)" 'an open request names it'
-req_file someone '' ''; echo "See \`$data/shot.png\`" > director/reports/R-0001-analyst.md; kept "a report of an open request names it" "$(req prune)" 'an open request names it'
-rm director/requests/open/R-0001.md
-# a running session of another home and another profile that names it; its registry file may be half-written
-mkdir -p "$HOME/.claude-two/sessions" "$HOME/.claude-two/projects/p"; runs far "$HOME/.claude-two/sessions"; echo '}}' >> "$HOME/.claude-two/sessions/far.json"
-printf '{"type":"user","message":{"content":"look in (%s)"}}\n' "$(dirname "$data")" > "$HOME/.claude-two/projects/p/far.jsonl"
-kept "another home's running session names it" "$(req prune)" 'a running session uses it'
-rm -f "${HOME:?}/.claude-two/sessions/far.json"; runs w-301; kept "its session is running" "$(req prune)" 'a running session uses it'; rm -f "${reg:?}/w-301.json"
-sleep 120 < "$data/shot.png" & busy=$!; kept "a process has a file open" "$(req prune)" 'a running process uses it'; kill $busy; wait $busy 2>/dev/null || true
-chmod 000 "$data/deep"; kept "part of it can't be read" "$(req prune)" "part of it can't be read"; chmod 755 "$data/deep"
-# when the running sessions can't all be told, nothing goes
-printf '{"pid":%s}\n' $$ > "$reg/odd.json"; out=$(req prune 2>&1) && fail "pruned with an unnamed running session: $out"; rm -f "${reg:?}/odd.json"
-out=$(CLAUDE_CODE_SESSION_ID=not-listed req prune 2>&1) && fail "pruned though the registry lacks this session: $out"
-out=$(req scratch); [[ -z $out ]] || fail "listed a small scratchpad: $out"
-[[ -f $data/measurements.csv ]] || fail "a refused prune cleared data"
-out=$(req prune)
-for n in measurements.csv shot.png deep; do [[ ! -e $data/$n ]] || fail "quiet scratchpad: $n not cleared: $out"; done
-[[ -f $data/query.sql ]] || fail "cleared a small file: $out"
-
-# what stays in a quiet scratchpad (here the older form, whose path names home and session): unsaved git work under any
-# ref, notes, .env files, also in a build folder
-quiet=$T/claude-1/$(pwd -P | sed 's/[^A-Za-z0-9-]/-/g')/w-old/scratchpad; mkdir -p "$quiet"/{out,build,noted,envd,readme}; row w-old
-for n in out/x build/x noted/x envd/x readme/x download.zip; do big "$quiet/$n"; done
-echo n > "$quiet/noted/findings.md"; echo K=1 > "$quiet/envd/.env"; echo K=1 > "$quiet/build/.env"; echo r > "$quiet/readme/readme.md"
-for n in pushed commit branch stash dirty tag note tagobj ignored; do git clone -q "$R-origin.git" "$quiet/c-$n" -b main; big "$quiet/c-$n/.git/pad"; done
-(cd "$quiet/c-commit" && g commit -q --allow-empty -m local); (cd "$quiet/c-branch" && git checkout -q -b b && g commit -q --allow-empty -m local && git checkout -q main)
-(cd "$quiet/c-stash" && echo s > a && g stash -q); echo d > "$quiet/c-dirty/new"
-(cd "$quiet/c-tag" && git checkout -q --detach && echo u > unique && g add unique && g commit -qm u && git tag only-backup && git checkout -q main)
-(cd "$quiet/c-note" && g notes add -m n); (cd "$quiet/c-tagobj" && g tag -a v1 -m 'words only here')
-printf 'build/\n' > "$quiet/c-ignored/.git/info/exclude"; mkdir "$quiet/c-ignored/build"; echo K=1 > "$quiet/c-ignored/build/.env"
-git init -q --bare "$quiet/bare.git"; big "$quiet/bare.git/pad"
-git init -q "$quiet/norem"; (cd "$quiet/norem" && g commit -q --allow-empty -m x); big "$quiet/norem/.git/pad"
-git clone -q "$quiet/norem" "$quiet/inner"; big "$quiet/inner/.git/pad"
-git clone -q "$R" "$quiet/holds"; big "$quiet/holds/.git/pad"; git -C "$quiet/holds" worktree add -q --detach "$W/of-holds"
-old "$quiet"; out=$(req prune)
-for n in out download.zip c-pushed; do [[ ! -e $quiet/$n ]] || fail "scratch $n not cleared: $out"; done
-for n in noted/findings.md envd/.env build/.env readme/readme.md c-commit c-branch c-stash c-dirty c-tag c-note c-tagobj c-ignored/build/.env bare.git norem inner holds; do [[ -e $quiet/$n ]] || fail "scratch $n lost: $out"; done
-# another home's scratchpad stays, however old
-big "$other/z"; old "$other"; out=$(req prune); [[ -f $other/z ]] || fail "cleared another home's scratchpad: $out"
-
-# req scratch: the largest three from the last prune's measurements, in one line, without their full path
-now=$(date +%s); mkdir -p "$T/claude-1/s"/{401,402,403,404}/scratchpad
-for r in "401 22020096 7200 R-0188 is open" "402 1048576 864000 " "403 524288 864000 " "404 209715 864000 " "gone 99999999 1 "; do read -r n kb age why <<< "$r"
-  printf '%s\t%s\t%s\t%s\t%s\n' $((now - 3600)) "$kb" $((now - age)) "$T/claude-1/s/$n/scratchpad" "$why"; done | sort -t$'\t' -k2,2nr > director/scratch-sizes.tsv
-[[ $(req scratch) == "largest scratchpads, measured 1h ago: s/401/scratchpad 21.0 GB, last changed 2h ago (R-0188 is open); s/402/scratchpad 1.0 GB, last changed 10d ago; s/403/scratchpad 0.5 GB, last changed 10d ago" ]] || fail "req scratch: $(req scratch)"
-export HOME=$OLDHOME
+# req scratch lists the largest first, for the whole Mac, and deletes nothing
+S=$T/tmp/claude-$(id -u); mkdir -p "$S/s/1/scratchpad" "$S/-slug/2/scratchpad"
+dd if=/dev/zero of="$S/s/1/scratchpad/f" bs=1024 count=2048 2>/dev/null; dd if=/dev/zero of="$S/-slug/2/scratchpad/f" bs=1024 count=20480 2>/dev/null
+old "$S/s"; before=$(find "$S"); out=$(CLAUDE_CODE_TMPDIR=$T/tmp req scratch)
+[[ $out == "largest scratchpads on this Mac, any project's: "*"/-slug/2/scratchpad 0.0 GB, last changed 0m ago; "*"/s/1/scratchpad 0.0 GB, last changed "*"d ago" && $out != *$'\n'* ]] || fail "scratch line: $out"
+[[ $(find "$S") == "$before" ]] || fail "req scratch changed something"
+[[ -z $(CLAUDE_CODE_TMPDIR=$T/none req scratch) ]] || fail "req scratch with no scratchpads"
 
 # link: the fixed path points at these scripts, and a real folder there is left alone
 B=$T/share/bin
