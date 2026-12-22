@@ -543,24 +543,32 @@ where_of() {
   return 0
 }
 
+# the patch-id of the diff from $2 to $3 in $1; fails when any part of it fails
+wt_patch() { git -C "$1" diff --no-renames "$2" "$3" 2>/dev/null | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1; }
+
 # pushed = on a remote branch; or landed by squash: the files it changed match origin's default branch, or its whole
 # diff is the diff of one commit there (patch-id). Any error means not pushed.
 wt_pushed() {
-  local wt=$1 def base f pid c files=()
+  local wt=$1 def base f pid c list rc=0 files=()
   c=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null) || return 1
   [[ -z $c ]] || return 0
-  def=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+  # 1: origin/HEAD is not set
+  def=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || { [[ $? == 1 ]] || return 1; def=origin/main; }
   base=$(git -C "$wt" merge-base HEAD "$def" 2>/dev/null) || return 1
   while IFS= read -r -d '' f; do files+=(":(literal)$f"); done \
     < <(git -C "$wt" diff --no-renames --name-only -z "$base" HEAD 2>/dev/null && printf '//complete\0')
   [[ ${#files[@]} -gt 0 && ${files[${#files[@]}-1]} == ':(literal)//complete' ]] || return 1
   unset "files[${#files[@]}-1]"
-  if [[ ${#files[@]} -gt 0 ]] && git -C "$wt" diff --quiet HEAD "$def" -- "${files[@]}" 2>/dev/null; then return 0; fi
-  pid=$(git -C "$wt" diff --no-renames "$base" HEAD 2>/dev/null | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1) || return 1
-  [[ -n $pid ]] || return 1
-  while IFS= read -r c; do
-    [[ $(git -C "$wt" diff --no-renames "$c^" "$c" 2>/dev/null | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1) == "$pid" ]] && return 0
-  done < <(git -C "$wt" rev-list --no-merges --max-count=1000 "$base..$def" 2>/dev/null)
+  [[ ${#files[@]} -gt 0 ]] || return 1
+  git -C "$wt" diff --quiet HEAD "$def" -- "${files[@]}" 2>/dev/null || rc=$?
+  [[ $rc != 0 ]] || return 0
+  [[ $rc == 1 ]] || return 1  # 1: they differ; anything else is an error
+  pid=$(wt_patch "$wt" "$base" HEAD) && [[ -n $pid ]] || return 1
+  list=$(git -C "$wt" rev-list --no-merges --max-count=1000 "$base..$def" 2>/dev/null) || return 1
+  for c in $list; do
+    c=$(wt_patch "$wt" "$c^" "$c") || return 1
+    [[ $c != "$pid" ]] || return 0
+  done
   return 1
 }
 
@@ -584,15 +592,19 @@ prune_repo() {
 # why folder $1 of director/worktrees must stay; nothing when it can go. $2: what lsof says is open. A check that fails is
 # a reason to stay, and so is a warning, which is why stderr is read too.
 wt_keep() {
-  local wt=$1 adm top list out f
+  local wt=$1 adm common top list out f
   local -x LC_ALL=C GIT_OPTIONAL_LOCKS=0
   # lsof writes other characters as escapes, so a process in there would be missed
   [[ $wt != *[!\ -~]* && $wt != *\\* ]] || { echo "unusual characters in its path"; return; }
-  { adm=$(git -C "$wt" rev-parse --absolute-git-dir) && top=$(git -C "$wt" rev-parse --show-toplevel) \
+  { adm=$(git -C "$wt" rev-parse --absolute-git-dir) && common=$(git -C "$wt" rev-parse --git-common-dir) && top=$(git -C "$wt" rev-parse --show-toplevel) \
     && list=$(git -C "$wt" worktree list --porcelain); } 2>/dev/null || { echo "git can't read it"; return; }
   # only a linked worktree has a commondir file; a symlink or a plain folder has another toplevel, a copy is not in the list
   [[ $top == "$wt" && -f $adm/commondir && $'\n'$list$'\n' == *$'\nworktree '"$wt"$'\n'* ]] || { echo "not a linked worktree"; return; }
-  for f in locked rebase-merge rebase-apply; do [[ ! -e $adm/$f ]] || { echo "$f"; return; }; done
+  # git empties the git dir too, through symlinks: it must really be in the repo's worktrees/ and hold none
+  [[ $(cd "$adm" && pwd -P) == "$(cd "$common" && pwd -P)/worktrees/${adm##*/}" ]] && out=$(find "$adm" -type l -print -quit 2>&1) && [[ -z $out ]] \
+    || { echo "its git dir has symlinks"; return; }
+  # an operation in progress can leave status clean
+  for f in locked rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG sequencer; do [[ ! -e $adm/$f ]] || { echo "$f"; return; }; done
   out=$(git -C "$wt" status --porcelain --untracked-files=normal --ignore-submodules=none 2>&1) && [[ -z $out ]] || { echo "uncommitted changes"; return; }
   # status is silent about files marked skip-worktree or assume-unchanged
   out=$(git -C "$wt" ls-files -v 2>&1) && [[ $'\n'$out != *$'\n'[!H]* ]] || { echo "files hidden from git status"; return; }

@@ -490,13 +490,24 @@ git init -q "$N"; rm -rf "${mine:?}"; git -C "$R" worktree prune; mkdir "$mine";
 printf '%s\n' node_modules/ '.env*' '*.md' /out/ > "$R/.gitignore"; echo 1 > "$R/p1"; g -C "$R" add .gitignore p1; g -C "$R" commit -qm ignore
 git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin
 add() { git -C "$R" worktree add -q --detach "$1" origin/main; }
-for n in free hidden locked rebase recent busy env md note report repo unread café; do add "$mine/$n"; done
+for n in free hidden locked rebase recent busy env md note report repo unread café merge pick revert bisect seq admin inner; do add "$mine/$n"; done
 mkdir -p "$mine/free/node_modules/x" "$mine/free/out" "$mine"/{note,report,repo,unread}/out
 touch "$mine"/free/node_modules/x/{.env,notes.md,report.html} "$mine/free/out/app.js" "$mine/env/.env.local" "$mine/md/plan.md" "$mine/note/out/notes.txt" "$mine/report/out/Report.html"
 echo changed > "$mine/hidden/a"; git -C "$mine/hidden" update-index --skip-worktree a
 git -C "$R" worktree lock "$mine/locked"; mkdir "$(git -C "$mine/rebase" rev-parse --absolute-git-dir)/rebase-merge"
 git init -q "$mine/repo/out/r"; cp -R "$mine/free" "$mine/copy"; git clone -q "$R" "$mine/clone"; mkdir "$mine/plain"
 add "$other/linked"; ln -s "$other/linked" "$mine/link"; mkdir "$mine/broken"; echo "gitdir: $T/nowhere" > "$mine/broken/.git"
+# conflicts resolved to our side: status is clean, the operation is not finished
+gd() { git -C "$mine/$1" rev-parse --absolute-git-dir; }
+git -C "$R" worktree add -q --detach "$other/side" origin/main~1; (cd "$other/side" && echo side > p1 && g add p1 && g commit -qm side); side=$(git -C "$other/side" rev-parse HEAD)
+for x in 'merge merge --no-ff --no-commit' 'pick cherry-pick' 'revert revert --no-edit'; do
+  read -r n x <<< "$x"; g -C "$mine/$n" $x "$side" > /dev/null 2>&1 && fail "no conflict in $n"
+  git -C "$mine/$n" checkout -q --ours p1; git -C "$mine/$n" add p1; [[ -z $(git -C "$mine/$n" status --porcelain) ]] || fail "$n is not clean"
+done
+git -C "$mine/bisect" bisect start > /dev/null 2>&1; mkdir "$(gd seq)/sequencer"
+# git dirs that lead elsewhere: one moved out and symlinked back, one with a symlink in it
+x=$(gd admin); mv "$x" "$T/ext"; ln -s "$T/ext" "$x"; git -C "$R" rev-parse --absolute-git-dir > "$T/ext/commondir"; echo unique > "$T/ext/data.csv"
+ln -s "$other" "$(gd inner)/out"
 old "$mine" "$other"; chmod 000 "$mine/unread/out"; touch "$mine/recent/a"
 (cd "$mine/busy" && exec sleep 300) & busy=$!
 out=$(req prune); kill "$busy"; chmod 755 "$mine/unread/out" || fail "prune removed unread: $out"
@@ -508,6 +519,13 @@ done <<'EOF2'
 hidden|hidden from git status
 locked|locked
 rebase|rebase-merge
+merge|MERGE_HEAD
+pick|CHERRY_PICK_HEAD
+revert|REVERT_HEAD
+bisect|BISECT_LOG
+seq|sequencer
+admin|its git dir has symlinks
+inner|its git dir has symlinks
 recent|last hour
 busy|a process uses it
 env|ignored .env.local
@@ -523,7 +541,7 @@ plain|not a linked worktree
 link|not a linked worktree
 broken|git can't read it
 EOF2
-[[ -d $other/linked ]] || fail "prune followed a symlink out of director/worktrees"
+[[ -d $other/linked && -f $T/ext/data.csv ]] || fail "prune followed a symlink out of director/worktrees"
 
 # a check that fails, even after partial output, keeps the worktree; a failed process listing stops the prune
 rm -rf "${mine:?}"; git -C "$R" worktree prune; mkdir "$mine"; add "$mine/free"; add "$mine/part"
@@ -533,8 +551,8 @@ mkdir "$T/shim"; real=$(command -v git)
 cat > "$T/shim/git" <<EOF2
 #!/bin/bash
 [[ " \$* " == *" \$FAULT "* ]] || exec "$real" "\$@"
-case \$FAULT in --name-only) printf 'p1\\0' ;; 'branch -r'|rev-parse|'worktree list') "$real" "\$@" ;; esac
-exit 1
+case \$FAULT in --name-only) printf 'p1\\0' ;; 'branch -r'|rev-parse|'worktree list'|symbolic-ref|merge-base|rev-list|patch-id|*^*) "$real" "\$@" ;; esac
+exit 2
 EOF2
 chmod +x "$T/shim/git"
 for x in rev-parse 'worktree list' status 'ls-files -v' 'branch -r' 'ls-files -o' 'worktree remove'; do
@@ -549,6 +567,15 @@ done; rm "$T/shim/lsof"
 mv "$mine" "$T/moved"; ln -s "$T/moved" "$mine"; out=$(req prune); [[ -d $T/moved/free ]] && grep -q 'behind a symlink' <<< "$out" || fail "prune went through a symlink: $out"
 rm "$mine"; mv "$T/moved" "$mine"; out=$(FAULT=--name-only PATH="$T/shim:$PATH" req prune)
 [[ ! -d $mine/free && -d $mine/part ]] || fail "only the pushed worktree can go when the list of changed files is cut short: $out"
+
+# landed as one commit whose file changed again later: the history decides, and only if every step of reading it works
+add "$mine/landed"; (cd "$mine/landed" && echo 3 > p3 && g add p3 && g commit -qm p3)
+echo 3 > "$R/p3"; g -C "$R" add p3; g -C "$R" commit -qm "squash p3"; c=$(git -C "$R" rev-parse HEAD); echo 4 > "$R/p3"; g -C "$R" commit -qam "later p3"
+git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin; old "$mine"
+for x in symbolic-ref merge-base 'diff --quiet' rev-list "$c^ $c" patch-id; do
+  out=$(FAULT=$x PATH="$T/shim:$PATH" req prune 2>&1); [[ -d $mine/landed ]] || fail "prune removed a squash-merged worktree when git $x failed: $out"
+done
+out=$(req prune); [[ ! -d $mine/landed ]] || fail "worktree landed by an older commit kept: $out"
 
 # req scratch lists the largest first, for the whole Mac, and deletes nothing
 S=$T/tmp/claude-$(id -u); mkdir -p "$S/s/1/scratchpad" "$S/-slug/2/scratchpad"
