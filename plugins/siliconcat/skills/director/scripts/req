@@ -36,10 +36,12 @@ req asks [--mine]                 open asks of open requests: id, since (UTC), t
                                   --mine only those of requests this session owns (CLAUDE_CODE_SESSION_ID) and orphaned ones
 req rework ID WORKER WHY          record a round of rework: a failed verify, a user correction, a reopen
 req stats                         closed requests without rework, and rework rounds by role
-req prune [--dry-run]             remove what this home's workers left: worktrees in any repo (tied to a worker session by its transcript) that are
-                                  clean, pushed or squash-merged, untouched for an hour, in no running process's folder and without ignored files
-                                  that can't be rebuilt; then entries of 1 MB or more in the scratchpads of sessions silent for a day, except those
-                                  holding notes, reports, .env files or unsaved git work. Logs removals to director/prune.log; --dry-run only lists
+req prune [--dry-run]             remove what this home's workers left: worktrees in any repo that a worker session's own command made there, when
+                                  clean, pushed or squash-merged, untouched for an hour, unused by any session or process and without ignored files
+                                  that may be work; and scratchpads where no file changed for 7 days and that no open request, running session
+                                  (any home) or process uses: every entry of 1 MB or more goes, data included, except those holding notes,
+                                  reports, .env files or unsaved git work. Logs removals to director/prune.log; --dry-run only lists
+req scratch                       the largest scratchpads of this home, their size and age, as the last prune measured them
 req open                          one line per open request: mine, other:<session> or unowned (made before owners);
                                   the owner's state: live (its process is running a turn), idle <age> (its process waits),
                                   ended <age> (no process, active under a day ago), gone <age> (no process, silent over a
@@ -561,46 +563,70 @@ wt_pushed() {
   return 1
 }
 
-# ignored files that a build, an install or a tool makes again. Anything else ignored counts as work.
-REBUILDABLE='(^|/)(node_modules|bower_components|dist|build|out|target|coverage|test-results|playwright-report|cdk\.out|paraglide|Pods|DerivedData|__pycache__|\.?venv|_|[^/]*\.egg-info|\.(next|nuxt|output|turbo|expo|astro|svelte-kit|vercel|open-next|wrangler|serverless|lambda|cache|parcel-cache|gradle|cxx|build|swiftpm|pytest_cache|mypy_cache|ruff_cache|tox|nyc_output|DS_Store|eslintcache))(/|$)|(\.(tsbuildinfo|pyc|log)|/?junit\.xml)$'
+# Folders that only a package manager or a cache writes, and folders a build writes but people also use.
+INSTALLED='node_modules bower_components Pods __pycache__ .venv venv .pytest_cache .mypy_cache .ruff_cache .tox .expo'
+BUILT='(^|/)(dist|build|out|target|coverage|test-results|playwright-report|cdk\.out|paraglide|DerivedData|_|[^/]*\.egg-info|\.(next|nuxt|output|turbo|astro|svelte-kit|vercel|open-next|wrangler|serverless|lambda|cache|parcel-cache|gradle|cxx|build|swiftpm|nyc_output))(/|$)|(\.(tsbuildinfo|pyc)|(^|/)(junit\.xml|\.DS_Store|\.eslintcache))$'
+NOTES=(-name '.env*' -o -iname '*.md' -o -iname '*note*' -o -iname '*report*' -o -name '*.patch' -o -name '*.diff' -o -name '*.bundle')
+DATA=(-o -iname '*.csv' -o -iname '*.tsv' -o -iname '*.parquet' -o -iname '*.sqlite*' -o -iname '*.db' -o -iname '*.sql' -o -iname '*.xls*' -o -iname '*.pdf' -o -iname '*.ipynb' -o -iname '*.jsonl')
+# a scratchpad with any file changed this recently is kept whole
+SCRATCH_DAYS=7
 
-# working folders of the running processes; nothing when they can't be read
-process_dirs() {
-  if [[ -d /proc/self ]]; then readlink /proc/[0-9]*/cwd 2>/dev/null
-  else LC_ALL=en_US.UTF-8 lsof -w -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; fi || true
-}
-in_use() { [[ $'\n'$PROC_DIRS$'\n' == *$'\n'"$1"[$'\n/']* ]]; }
-
-# is one of these sessions (comma-separated) running? When the registry can't say, a day of silence stands in.
-any_open() {
-  local s age
-  for s in ${1//,/ }; do
-    [[ $s != - ]] || continue
-    [[ $s != "${CLAUDE_CODE_SESSION_ID:-}" ]] || return 0
-    session_proc "$s" >/dev/null && return 0
-    [[ $REG_OK == 1 ]] && continue
-    age=$(iso_age "$(last_entry "$s")")
-    [[ -n $age ]] && ((age >= GONE_AFTER)) || return 0
-  done
-  return 1
-}
-# has every one of these sessions been silent for a day? No transcript: can't tell, so no.
-all_gone() {
-  local s age
-  for s in ${1//,/ }; do
-    age=$(iso_age "$(last_entry "$s")")
-    [[ -n $age ]] && ((age >= GONE_AFTER)) || return 1
-  done
+# the files under $1, NUL-separated, that match the find expression after it. Installed folders are searched at their top
+# only. A find that fails prints a name of its own: what can't be read is kept.
+files_like() {
+  local d=$1 n inst=(); shift
+  for n in $INSTALLED; do inst+=(${inst[@]+-o} -name "$n"); done
+  find "$d" -type d \( "${inst[@]}" \) -prune -exec find {} -maxdepth 1 -type f ! -iname 'readme*' \( "$@" \) -print0 \; \
+    -o -name .git -prune -o -type f \( "$@" \) -print0 2>/dev/null || printf '%s\0' "$d/(unreadable)"
 }
 
-# the first ignored path of checkout $1 that can't be rebuilt and isn't the same file in the main checkout $2
+# the files and folders this user's processes have open. Any error means the list may miss one, so it fails.
+process_files() {
+  local out err rc=0
+  err=$(mktemp); out=$(LC_ALL=en_US.UTF-8 lsof -nP -u "$(id -u)" -Fn 2>"$err") || rc=$?
+  [[ $rc == 0 && ! -s $err && -n $out ]] || rc=1
+  rm -f "$err"; [[ $rc == 0 ]] && sed -n 's/^n\//\//p' <<< "$out" | sort -u
+}
+in_use() { [[ $'\n'$PROC_FILES$'\n' == *$'\n'"$1"[$'\n/']* ]]; }
+
+# the running sessions of every profile go in LIVE, one id per line. Fails when it can't be sure of them all: a running
+# process whose file names no session, or a registry that is missing or lacks this session.
+live_sessions() {
+  local d dirs=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions") sid _
+  for d in "$HOME"/.claude*/sessions; do [[ ! -d $d || $d == "${dirs[0]}" ]] || dirs+=("$d"); done
+  # by pattern, not as JSON: a file caught half-written still names a running session
+  REGISTRY=$(perl -e 'for my $f (map { glob("\Q$_\E/*.json") } @ARGV) {
+      my $s = ""; if (open my $h, "<", $f) { local $/; $s = <$h> // "" } elsif (!-e $f) { next }
+      my %v = map { ($_ => $s =~ /"$_"\s*:\s*"?([^",}]*)/ ? $1 : "") } qw(sessionId pid status statusUpdatedAt procStart);
+      $v{pid} = $1 if $v{pid} !~ /^\d+$/ && $f =~ m{/(\d+)\.json\z};
+      next unless $v{pid} =~ /^\d+$/ && (kill(0, $v{pid}) || $!{EPERM});
+      $v{sessionId} =~ /^[\w-]+$/ or die "no session id in $f\n";
+      print join("\t", @v{qw(sessionId pid status statusUpdatedAt procStart)}), "\n" }' "${dirs[@]}") || return 1
+  REG_OK=1
+  LIVE=$(while IFS=$'\t' read -r sid _; do if session_proc "$sid" >/dev/null; then echo "$sid"; fi; done <<< "$REGISTRY" | sort -u)
+  [[ -n $LIVE ]] && { [[ -z ${CLAUDE_CODE_SESSION_ID:-} ]] || is_live "$CLAUDE_CODE_SESSION_ID"; }
+}
+# is one of these sessions (comma-separated) running?
+is_live() { local s; for s in ${1//,/ }; do [[ $'\n'$LIVE$'\n' == *$'\n'"$s"$'\n'* ]] && return 0; done; return 1; }
+
+# the first ignored path of checkout $1 that may be someone's work and isn't the same file in the main checkout $2
 ignored_work() {
-  local p
+  local p f n
   while IFS= read -r -d '' p; do
-    [[ $p =~ $REBUILDABLE || -L $1/${p%/} ]] && continue
-    [[ -n $2 && -f $1/$p ]] && cmp -s "$1/$p" "$2/$p" && continue
-    echo "$p"; return
-  done < <(git -C "$1" ls-files -o -i --exclude-standard --directory -z 2>/dev/null)
+    [[ ! -L $1/${p%/} ]] || continue
+    if [[ $p != */ ]]; then
+      [[ -n $2 && -f $1/$p ]] && cmp -s "$1/$p" "$2/$p" && continue
+      [[ ! $p =~ $BUILT ]] || [[ -n $(files_like "$1/$p" "${NOTES[@]}" "${DATA[@]}" | tr '\0' x) ]] || continue
+      echo "$p"; return
+    fi
+    n=${p%/}; n=${n##*/}
+    [[ " $INSTALLED " == *" $n "* || $p =~ $BUILT ]] || { echo "$p"; return; }
+    while IFS= read -r -d '' f; do
+      f=${f#"$1/"}; f=${f//\/\//\/}
+      [[ -n $2 ]] && cmp -s "$1/$f" "$2/$f" && continue
+      echo "$f"; return
+    done < <(files_like "$1/${p%/}" "${NOTES[@]}" "${DATA[@]}")
+  done < <(git -C "$1" ls-files -o -i --exclude-standard --directory -z 2>/dev/null || printf '%s\0' "(unreadable)")
 }
 recent() { [[ -n $(find "$1" -path "$1/.git" -prune -o -mmin -60 -print -quit 2>/dev/null) ]]; }
 dirty() { local s; s=$(git -C "$1" status --porcelain -unormal 2>/dev/null) || return 0; [[ -n $s ]]; }
@@ -608,91 +634,166 @@ dirty() { local s; s=$(git -C "$1" status --porcelain -unormal 2>/dev/null) || r
 # why worktree $1 (main checkout $2, sessions $3) must stay; nothing when it can go
 tree_keep() {
   local i
-  if any_open "$3"; then echo "its session is open"
-  elif in_use "$1"; then echo "a running process works in it"
+  if is_live "$3"; then echo "its session is open"
+  elif in_use "$1"; then echo "a running process uses it"
+  elif [[ -f $(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)/locked ]]; then echo "locked"
   elif dirty "$1"; then echo "uncommitted changes"
   elif ! wt_pushed "$1"; then echo "HEAD not pushed"
-  elif i=$(ignored_work "$1" "$2"); [[ -n $i ]]; then echo "ignored file $i can't be rebuilt"
+  elif i=$(ignored_work "$1" "$2"); [[ -n $i ]]; then echo "ignored file $i may be someone's work"
   elif recent "$1"; then echo "changed in the last hour"; fi
 }
 
-# why the clone at $1, inside scratchpad $2, must stay; nothing when all of it is on a remote outside the scratchpad
+# why the clone at $1, inside a scratchpad, must stay; nothing when every ref it has is on a remote outside every scratchpad
 clone_keep() {
-  local i u
+  local i n u out=()
   if [[ -f $1/.git ]] && grep -q /worktrees/ "$1/.git"; then echo "it holds worktree $1"; return; fi
   if dirty "$1"; then echo "uncommitted changes in $1"; return; fi
-  if git -C "$1" rev-parse -q --verify refs/stash >/dev/null; then echo "a stash in $1"; return; fi
-  i=$(git -C "$1" rev-list -n1 --branches HEAD --not --remotes 2>/dev/null) || i=unknown
-  [[ -z $i ]] || { echo "commits not pushed in $1"; return; }
   for i in "$1"/.git/worktrees/*/; do [[ ! -d $i ]] || { echo "$1 has worktrees"; return; }; done
-  while read -r _ u; do
-    u=${u#file://}
-    [[ $u != "$2"/* && $u != .* ]] || { echo "the remote of $1 is in the scratchpad"; return; }
-  done < <(git -C "$1" config --get-regexp '^remote\..*\.url$')
-  i=$(ignored_work "$1" ""); [[ -z $i ]] || echo "ignored file $1/$i can't be rebuilt"
+  while IFS= read -r n; do
+    u=$(git -C "$1" config --get "remote.$n.url") || continue; u=${u#file://}
+    # a remote that is a folder counts when it exists and is not itself in a scratchpad
+    if [[ $u == [/.]* ]]; then u=$(cd "$1" && cd "$u" 2>/dev/null && pwd -P) || continue; [[ ! $u =~ /claude-[0-9]+/ ]] || continue; fi
+    out+=("--remotes=$n")
+  done < <(git -C "$1" remote 2>/dev/null)
+  # --objects: a tag object, or a ref to a file, is work too
+  i=$(git -C "$1" rev-list --objects -n1 --all HEAD --not ${out[@]+"${out[@]}"} 2>/dev/null) || i=unknown
+  [[ -z $i ]] || { echo "commits, tags or a stash that no remote has in $1"; return; }
+  i=$(ignored_work "$1" ""); [[ -z $i ]] || echo "ignored file $1/$i may be someone's work"
 }
 
 # why entry $1 of scratchpad $2 must stay; nothing when it can go
-scratch_keep() {
+entry_keep() {
   local p c why clones=()
   if [[ -L $1 ]]; then return; fi
-  if in_use "$1"; then echo "a running process works in it"; return; fi
   while IFS= read -r -d '' p; do
     c=${p%/.git}
-    why=$(clone_keep "$c" "$2"); [[ -z $why ]] || { echo "$why"; return; }
+    why=$(clone_keep "$c"); [[ -z $why ]] || { echo "$why"; return; }
     clones+=("$c")
-  done < <(find "$1" -name node_modules -prune -o -name .git -prune -print0 2>/dev/null)
+  done < <(find "$1" -name node_modules -prune -o -name .git -prune -print0 2>/dev/null || printf '%s\0' "$1/(unreadable)/.git")
   # a HEAD file outside .git is a bare repo
   while IFS= read -r -d '' p; do
     for c in ${clones[@]+"${clones[@]}"}; do [[ $p != "$c"/* ]] || continue 2; done
-    [[ ! ${p#"$2"/} =~ $REBUILDABLE ]] || continue
     echo "it holds ${p#"$2"/}"; return
-  done < <(find "$1" \( -name node_modules -o -name .git \) -prune -o -type f ! -iname 'readme*' \
-    \( -name HEAD -o -name '.env*' -o -iname '*.md' -o -iname '*note*' -o -iname '*report*' -o -name '*.patch' -o -name '*.bundle' \) -print0 2>/dev/null)
-  if recent "$1"; then echo "changed in the last hour"; fi
+  done < <(files_like "$1" -name HEAD -o "${NOTES[@]}")
 }
 
-keep() { kept=$((kept+1)); if [[ -n $dry || $kept -le 20 ]]; then echo "kept $1: $2"; fi; }
+# "<KB on disk> <time of its newest file or folder>" of a scratchpad; fails when part of it can't be read
+scratch_stat() {
+  perl -MFile::Find -e 'no warnings "File::Find"; local $SIG{__WARN__} = sub { exit 1 }; use warnings;
+    my ($kb, $new) = (0, 0); find({ no_chdir => 1, wanted => sub { my @s = lstat $_ or exit 1; $kb += $s[12] / 2; $new = $s[9] if $s[9] > $new } }, $ARGV[0]);
+    printf "%d %d\n", $kb, $new' "$1" 2>/dev/null
+}
+
+# What open requests use, whichever director owns them: OPEN_SIDS, their owners' and workers' sessions ("id R-NNNN" lines;
+# a worker name used twice counts both times), and OPEN_NAMED, the scratchpads their own file or a report of theirs names.
+open_request_use() {
+  local f id owner names re="" own=()
+  OPEN_SIDS="" OPEN_NAMED=""
+  for f in "$REQ"/open/R-*.md; do
+    [[ -f $f ]] || continue
+    id=$(basename "$f" .md); re+=${re:+|}$id; own+=("$f")
+    owner=$(get_front "$f" owner); names=$(list_front "$f" workers)
+    OPEN_SIDS+="$owner $id"$'\n'$(awk -F'\t' -v n=",$names," -v id="$id" 'index(n, "," $2 ",") {print $5, id}' "$ROOT/director/workers.tsv" 2>/dev/null || true)$'\n'
+  done
+  [[ -n $re ]] || return 0
+  while IFS= read -r -d '' f; do
+    if [[ $f =~ $re ]] || grep -qE "$re" "$f"; then own+=("$f"); fi
+  done < <(find "$ROOT/director/reports" -type f -size -4096 -print0 2>/dev/null)
+  OPEN_NAMED=$(grep -ohaE 'claude-[0-9]+/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+' "${own[@]}" | sort -u) || true
+}
+
+# why the whole scratchpad $1 (sessions $2, $3 = live when a running session of any home names it, newest file $4) must stay
+scratch_keep() {
+  local s id key=${1%/scratchpad}
+  key=claude-${key##*/claude-}
+  for s in ${2//,/ }; do
+    id=$(awk -v s="$s" '$1 == s {print $2; exit}' <<< "$OPEN_SIDS"); [[ -z $id ]] || { echo "$id is open"; return; }
+  done
+  if [[ $'\n'$OPEN_NAMED$'\n' == *$'\n'"$key"$'\n'* ]]; then echo "an open request names it"
+  elif [[ $3 != - ]] || is_live "$2"; then echo "a running session uses it"
+  elif in_use "$1"; then echo "a running process uses it"
+  elif [[ ! $4 =~ ^[0-9]+$ ]]; then echo "part of it can't be read"
+  elif (($(date +%s) - $4 < SCRATCH_DAYS * 86400)); then echo "changed in the last $SCRATCH_DAYS days"; fi
+}
+
+# A path as shown: a scratchpad without its claude-<uid>/ prefix, since a running session that names one keeps it.
+short() { if [[ $1 =~ /claude-[0-9]+/(.*) ]]; then echo "${BASH_REMATCH[1]}"; else echo "$1"; fi; }
+keep() {
+  local p; p=$(short "$1"); kept=$((kept+1))
+  if [[ -n $dry || $kept -le 20 ]]; then echo "kept $p: ${2//"$1"/$p}" | sed -E 's#/[^ ]*/claude-[0-9]+/##g'; fi
+}
 gone() {
-  if [[ -n $dry ]]; then echo "would remove $1"
+  if [[ -n $dry ]]; then echo "would remove $(short "$1")"
   else mkdir -p "$ROOT/director"; printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$ROOT/director/prune.log"; fi
 }
 
-# Remove what this home's workers left behind and nobody can miss: worktrees in any repo, then the scratchpads of
-# sessions silent for a day (entries of 1 MB or more). scripts/home-trees says what is this home's; what it can't tie to a session stays.
+# remove worktree $3 of repo $2 (sessions $1), or say why not
+prune_tree() {
+  local by=$1 repo=$2 wt=$3 main="" why br onremote
+  [[ $repo != */.git ]] || main=${repo%/.git}
+  why=$(tree_keep "$wt" "$main" "$by"); [[ -z $why ]] || { keep "$wt" "$why"; return; }
+  br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  onremote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)
+  if [[ -z $dry ]]; then git -C "$repo" worktree remove "$wt" 2>/dev/null || { keep "$wt" "git worktree remove refused"; return; }; fi
+  removed=$((removed+1)); gone "$wt"
+  [[ -n $dry || -z $onremote || $wt != */.claude/worktrees/agent-* || $br != worktree-agent-* ]] || git -C "$repo" branch -D "$br" >/dev/null
+}
+
+# Remove what this home's workers left behind and nobody can miss: worktrees in any repo, and scratchpads that no open
+# request, running session or process uses and where no file changed for SCRATCH_DAYS days. scripts/home-trees says what is
+# this home's. What isn't proven safe stays.
 cmd_prune() {
-  local dry="" kept=0 removed=0 cleared=0 others=0 ids found kind by repo wt main why br onremote e
+  local dry="" kept=0 removed=0 cleared=0 others=0 ids found kind by repo wt live why e kb new sizes="" d
+  local PROC_FILES LIVE OPEN_SIDS OPEN_NAMED
   [[ ${1:-} != --dry-run ]] || dry=1
-  PROC_DIRS=$(process_dirs); [[ -n $PROC_DIRS ]] || die "can't read the running processes' folders (lsof); nothing pruned"
+  PROC_FILES=$(process_files) || die "lsof can't list every process's files; nothing pruned"
+  live_sessions || die "can't tell which sessions are running; nothing pruned"
+  open_request_use
   export GIT_OPTIONAL_LOCKS=0  # looking at a worktree must not take its index lock
   ids=$({ cut -f5,7 "$ROOT/director/workers.tsv" 2>/dev/null | tr '\t' '\n'
     find "$REQ" -name 'R-*.md' -exec sed -n 's/^owner: //p' {} + 2>/dev/null
-    cut -f1 <<< "$REGISTRY" | sed 's/^./?&/'; } | sort -u) || true
-  found=$("$(dirname "${BASH_SOURCE[0]}")/home-trees" "$(projects_root)" "$ROOT" <<< "$ids") || die "home-trees failed; nothing pruned"
+    awk '{print "?" $0}' <<< "$LIVE"; } | sort -u) || true
+  local roots; roots=("$(projects_root)")
+  for d in "$HOME"/.claude*/projects; do [[ ! -d $d || $d == "${roots[0]}" ]] || roots+=("$d"); done
+  found=$("$(dirname "${BASH_SOURCE[0]}")/home-trees" "$ROOT" "${roots[@]}" <<< "$ids") || die "home-trees failed; nothing pruned"
   while IFS=$'\t' read -r kind by repo wt; do
     [[ $kind != other ]] || others=$((others+1))
-    [[ $kind == tree ]] || continue
-    main=""; [[ $repo != */.git ]] || main=${repo%/.git}
-    why=$(tree_keep "$wt" "$main" "$by"); [[ -z $why ]] || { keep "$wt" "$why"; continue; }
-    br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-    onremote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)
-    if [[ -z $dry ]]; then git -C "$repo" worktree remove "$wt" 2>/dev/null || { keep "$wt" "git worktree remove refused"; continue; }; fi
-    removed=$((removed+1)); gone "$wt"
-    [[ -z $dry && $by == - && -n $onremote && $br == worktree-agent-* ]] && git -C "$repo" branch -D "$br" >/dev/null
+    [[ $kind == tree && ! $wt =~ /claude-[0-9]+/([^/]+/){1,2}scratchpad/ ]] || continue
+    prune_tree "$by" "$repo" "$wt"
   done <<< "$found"
-  while IFS=$'\t' read -r kind by wt; do
-    [[ $kind == scratch && -n $(ls -A "$wt" 2>/dev/null) ]] || continue
-    if any_open "$by" || ! all_gone "$by"; then continue; fi
-    for e in "$wt"/* "$wt"/.[!.]*; do
+  while IFS=$'\t' read -r kind by d live; do
+    [[ $kind == scratch && -n $(ls -A "$d" 2>/dev/null) ]] || continue
+    read -r kb new <<< "$(scratch_stat "$d")" || true
+    why=$(scratch_keep "$d" "$by" "$live" "${new:-}")
+    sizes+="$(date +%s)"$'\t'"${kb:-0}"$'\t'"${new:-0}"$'\t'"$d"$'\t'"$why"$'\n'
+    [[ -z $why ]] || { keep "$d" "$why"; continue; }
+    while IFS=$'\t' read -r kind by repo wt; do
+      [[ $kind != tree || $wt != "$d"/* ]] || prune_tree "$by" "$repo" "$wt"
+    done <<< "$found"
+    for e in "$d"/* "$d"/.[!.]*; do
       [[ -e $e || -L $e ]] || continue
-      [[ $(du -sk "$e" 2>/dev/null | cut -f1) -ge 1024 ]] || continue  # too small to matter, and maybe someone's evidence
-      why=$(scratch_keep "$e" "$wt"); [[ -z $why ]] || { keep "$e" "$why"; continue; }
+      [[ ! -f $e/.git ]] || continue  # a worktree: prune_tree has judged it, or nothing ties it to a repo
+      kb=$(du -sk "$e" 2>/dev/null | awk 'NR == 1 {print int($1)}') || true
+      [[ ${kb:-0} -ge 1024 ]] || continue  # too small to matter, and maybe someone's evidence
+      why=$(entry_keep "$e" "$d"); [[ -z $why ]] || { keep "$e" "$why"; continue; }
       if [[ -z $dry ]]; then rm -rf -- "${e:?}" 2>/dev/null || { keep "$e" "could not delete all of it"; continue; }; fi
       cleared=$((cleared+1)); gone "$e"
     done
   done <<< "$found"
+  if [[ -z $dry ]]; then mkdir -p "$ROOT/director"; sort -t$'\t' -k2,2nr <<< "${sizes%$'\n'}" > "$ROOT/director/scratch-sizes.tsv"; fi
   [[ -n $dry || $kept -le 20 ]] || echo "... and $((kept-20)) more kept (req prune --dry-run lists them)"
   echo "${dry:+dry run: }pruned $removed worktrees and $cleared scratch entries, kept $kept; $others more worktrees in these repos are not tied to this home"
+}
+
+# the three largest scratchpads (100 MB or more) as the last prune measured them, in one line: measuring takes minutes, this doesn't
+cmd_scratch() {
+  local at kb new d why n=0 now line="" when=0; now=$(date +%s)
+  while IFS=$'\t' read -r at kb new d why; do
+    [[ $n -lt 3 && ${kb:-0} -ge 102400 && -d $d ]] || continue
+    n=$((n+1)); when=$at
+    line+="${line:+; }$(short "$d") $(awk -v k="$kb" 'BEGIN {printf "%.1f GB", k / 1048576}'), last changed $(ago $((now - new))) ago${why:+ ($why)}"
+  done < <(cat "$ROOT/director/scratch-sizes.tsv" 2>/dev/null)
+  [[ $n == 0 ]] || echo "largest scratchpads, measured $(ago $((now - when))) ago: $line"
 }
 
 cmd_open() {
@@ -906,7 +1007,7 @@ cmd_lint() {
 }
 
 cmd=${1:-}; shift || true
-case $cmd in adopt|asks|open|check|lint|prune) load_registry ;; esac
+case $cmd in adopt|asks|open|check|lint) load_registry ;; esac
 case $cmd in open|check|lint) load_terms ;; esac
 case $cmd in
   init) cmd_init ;;
@@ -922,6 +1023,7 @@ case $cmd in
   rework) cmd_rework "$@" ;;
   stats) cmd_stats ;;
   prune) cmd_prune "$@" ;;
+  scratch) cmd_scratch ;;
   open) cmd_open ;;
   show) cmd_show "$@" ;;
   check) cmd_check "$@" ;;

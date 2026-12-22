@@ -72,7 +72,7 @@ Rules:
 - Before you reply, remove the worktrees you made, once pushed (`git worktree remove <dir>`), and your scratchpad's clones, builds and downloads; keep what the report cites.
 - End the report with "Next time:" and one line on what would have made this job faster (a missing fact, tool or access).
 <builders and verifiers:>
-- Work in your own git worktree, never in the shared checkout, and verify through the repo's own scripts. Add it with a literal path, since `req prune` finds it by the name in the command. Verifiers: detached on the PR head in your scratchpad (`git worktree add --detach <dir> <sha>`).
+- Work in your own git worktree, never in the shared checkout, and verify through the repo's own scripts. Give `git worktree add` a literal path, not a loop variable or `$(...)`: `req prune` reads it from the command. Verifiers: detached on the PR head in your scratchpad (`git worktree add --detach <dir> <sha>`).
 - Stage explicit paths (`git add <path>...`), so only your change goes in.
 <verifiers:>
 - Check the door the brief gives against the base branch's `REVIEW.md`; if you would classify it stricter, say so and use the stricter. For a one-way door, run the full tier (on a plan job, judge the plan), mark every finding about the door Important (blocks the merge), and fail a PR that does not state its migration or rollback.
