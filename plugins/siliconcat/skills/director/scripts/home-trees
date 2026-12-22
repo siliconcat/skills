@@ -1,0 +1,115 @@
+#!/usr/bin/env perl
+# Ties scratchpads and git worktrees to one home project, for req prune. Read-only.
+#   home-trees PROJECTS_ROOT HOME < session ids, one per line; "?id" is a running session that may not be this home's
+# Two kinds of evidence, both from the sessions' own transcripts:
+#   - Claude Code records each session's scratchpad (attachment.snapshot.scratchpadDirectory);
+#   - a worktree elsewhere is a session's when git created it during a Bash call of that session that runs
+#     "worktree add" and names its folder. A name or a mention alone is not enough: other homes use the same repos.
+# Prints tab-separated:
+#   scratch  ids  dir                 ids: every given session that has it, comma-separated
+#   tree     ids  git-common-dir  dir (ids is - for this repo's own agent-* worktrees)
+#   other    -    git-common-dir  dir a worktree in one of those repos with no evidence
+use strict; use warnings;
+use JSON::PP; use Cwd qw(realpath); use Time::Local;
+
+my ($root, $home) = @ARGV;
+$home = realpath($home) // die "no such folder: $home\n";
+my (%scratch, %base, %repo, @calls, @ids);
+
+sub slurp { open my $h, "<", $_[0] or return ""; local $/; my $s = <$h> // ""; $s =~ s/\s+\z//; $s }
+sub epoch { ($_[0] // "") =~ /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)/ ? timegm($6, $5, $4, $3, $2 - 1, $1) : undef }
+sub add_scratch {
+  my ($id, $dir) = @_;
+  $dir =~ m{^(/.+/claude-\d+)/(?:[^/]+/){1,2}scratchpad\z} && $dir !~ m{/\.\.?/} or return;
+  $base{$1} = 1;
+  -d $dir && !-l $dir or return;
+  $scratch{realpath($dir)}{$id} = 1;
+}
+# the git common dir of the repo that holds a folder
+my %seen;
+sub add_repo {
+  my $d = shift;
+  -d $d or return;
+  $d = realpath($d) // return;
+  while ($d ne "/" && !$seen{$d}++) {
+    if (-d "$d/.git") { $repo{realpath("$d/.git")} = 1; return }
+    if (-f "$d/.git") { $repo{realpath($1) // $1} = 1 if slurp("$d/.git") =~ m{^gitdir: (/.+)/worktrees/[^/]+\z}; return }
+    $d =~ s{/[^/]+\z}{} or return; $d = "/" if $d eq "";
+  }
+}
+
+my %given;
+while (my $id = <STDIN>) { chomp $id; push @ids, $id if $id =~ /^\??[\w-]+\z/ && !$given{$id}++ }
+my %file;  # id => transcripts, in whichever project folder it ran
+for (glob("\Q$root\E/*/*.jsonl"), glob("\Q$root\E/*/*/subagents/agent-*.jsonl")) {
+  push @{$file{$1}}, $_ if m{/([^/]+)/subagents/[^/]+\z} || m{/([^/]+)\.jsonl\z};
+}
+for my $id (@ids) {
+  (my $sid = $id) =~ s/^\?//;
+  for my $f (@{$file{$sid} // []}) {
+    open my $h, "<", $f or next;
+    my %open; my $mine = $id !~ /^\?/;
+    while (my $l = <$h>) {
+      my $snap = index($l, '"scratchpadDirectory"') >= 0;
+      # decoding is the slow part, and a request blob repeats the whole conversation: decode only the call and its result
+      my $use = $mine && index($l, "worktree add") >= 0 && index($l, '"type":"assistant"') >= 0 && index($l, '"tool_use"') >= 0;
+      my $res = %open && index($l, '"type":"user"') >= 0 && grep { index($l, $_) >= 0 } keys %open;
+      next unless $snap || $use || $res;
+      my $j = eval { decode_json($l) }; next unless ref $j eq "HASH";
+      if ($snap && ref $j->{attachment} eq "HASH" && ref $j->{attachment}{snapshot} eq "HASH") {
+        my $d = $j->{attachment}{snapshot}{scratchpadDirectory};
+        if (defined $d && !ref $d) { utf8::encode($d); add_scratch($id, $d) }
+      }
+      next unless $use || $res;
+      my $m = ref $j->{message} eq "HASH" ? $j->{message}{content} : undef; next unless ref $m eq "ARRAY";
+      for my $b (grep { ref eq "HASH" } @$m) {
+        my $t = $b->{type} // "";
+        if ($t eq "tool_use" && ($j->{type} // "") eq "assistant" && ref $b->{input} eq "HASH") {
+          my $c = $b->{input}{command} // ""; next unless !ref $c && $c =~ /worktree add/;
+          utf8::encode($c); my $cwd = $j->{cwd} // ""; utf8::encode($cwd);
+          $open{$b->{id}} = [$id, epoch($j->{timestamp}), undef, $c];
+          add_repo($cwd);
+          for my $p (split /[\s"'`;|&()<>=]+/, $c) {
+            $p =~ s{^(?:~|\$HOME|\$\{HOME\})(?=/)}{$ENV{HOME}};
+            add_repo($p =~ m{^/} ? $p : "$cwd/$p") if $p =~ m{/} && $p !~ /[\$*]/;
+          }
+        } elsif ($t eq "tool_result" && (my $c = delete $open{$b->{tool_use_id} // ""})) {
+          $c->[2] = epoch($j->{timestamp});
+          push @calls, $c if defined $c->[1] && defined $c->[2];
+        }
+      }
+    }
+  }
+}
+# the older scratchpad, <base>/<home as a slug>/<session>/scratchpad, names its session itself
+(my $slug = $home) =~ s/[^A-Za-z0-9-]/-/g;
+for my $id (@ids) { (my $sid = $id) =~ s/^\?//; add_scratch($id, "$_/$slug/$sid/scratchpad") for keys %base }
+
+for my $d (sort keys %scratch) {
+  my @s = sort keys %{$scratch{$d}};
+  delete $scratch{$d}, next unless grep { !/^\?/ } @s;
+  s/^\?// for @s;
+  $scratch{$d} = join ",", @s;
+  print "scratch\t$scratch{$d}\t$d\n" unless $d =~ /[\t\n]/;
+  add_repo($_) for map { s{/\.git\z}{}r } glob("\Q$d\E/*/.git"), glob("\Q$d\E/*/*/.git");
+}
+add_repo($home);
+
+for my $r (sort keys %repo) {
+  for my $a (glob("\Q$r\E/worktrees/*")) {
+    my $wt = slurp("$a/gitdir"); $wt =~ s{/\.git\z}{} or next;
+    $wt = "$a/$wt" if $wt !~ m{^/};
+    -d $wt or next;
+    $wt = realpath($wt); next if $wt =~ /[\t\n]/;
+    my $by = "";
+    if (index($wt, "$home/.claude/worktrees/agent-") == 0 && $r eq (realpath("$home/.git") // "")) { $by = "-" }
+    else { index($wt, "$_/") == 0 and $by = $scratch{$_} for keys %scratch }
+    if (!$by) {
+      # git writes commondir once, when it adds the worktree
+      my $made = (stat "$a/commondir")[9] // 0; my ($n) = $wt =~ m{([^/]+)\z};
+      my %by = map { $_->[0] => 1 } grep { $made >= $_->[1] && $made <= $_->[2] + 1 && $_->[3] =~ /(?<![\w.-])\Q$n\E(?![\w-]|\.\w)/ } @calls;
+      $by = join ",", sort keys %by;
+    }
+    print join("\t", $by ? ("tree", $by) : ("other", "-"), $r, $wt), "\n";
+  }
+}

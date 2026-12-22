@@ -36,7 +36,10 @@ req asks [--mine]                 open asks of open requests: id, since (UTC), t
                                   --mine only those of requests this session owns (CLAUDE_CODE_SESSION_ID) and orphaned ones
 req rework ID WORKER WHY          record a round of rework: a failed verify, a user correction, a reopen
 req stats                         closed requests without rework, and rework rounds by role
-req prune                         remove worktrees (own repo agent-*, repos in director/repos under this project's scratchpad) that are clean, pushed or squash-merged, untouched for an hour
+req prune [--dry-run]             remove what this home's workers left: worktrees in any repo (tied to a worker session by its transcript) that are
+                                  clean, pushed or squash-merged, untouched for an hour, in no running process's folder and without ignored files
+                                  that can't be rebuilt; then entries of 1 MB or more in the scratchpads of sessions silent for a day, except those
+                                  holding notes, reports, .env files or unsaved git work. Logs removals to director/prune.log; --dry-run only lists
 req open                          one line per open request: mine, other:<session> or unowned (made before owners);
                                   the owner's state: live (its process is running a turn), idle <age> (its process waits),
                                   ended <age> (no process, active under a day ago), gone <age> (no process, silent over a
@@ -558,38 +561,138 @@ wt_pushed() {
   return 1
 }
 
-# prune_repo REPO FILTER-GLOB DELETE-BRANCHES: remove clean, pushed, idle worktrees of REPO whose path matches the glob
-prune_repo() {
-  local repo=$1 pat=$2 delbr=$3 wt br onremote
-  while IFS= read -r wt; do
-    # shellcheck disable=SC2053
-    [[ $wt == $pat && -d $wt ]] || continue
-    if [[ -n $(git -C "$wt" status --porcelain 2>/dev/null) ]]; then echo "kept $wt: uncommitted changes"; kept=$((kept+1)); continue; fi
-    if ! wt_pushed "$wt"; then echo "kept $wt: HEAD not pushed"; kept=$((kept+1)); continue; fi
-    if [[ -n $(find "$wt" -path "$wt/.git" -prune -o -mmin -60 -print -quit 2>/dev/null) ]]; then echo "kept $wt: changed in the last hour"; kept=$((kept+1)); continue; fi
-    br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-    onremote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)
-    git -C "$repo" worktree remove "$wt" && removed=$((removed+1))
-    [[ $delbr == 1 && -n $onremote && $br == worktree-agent-* ]] && git -C "$repo" branch -D "$br" >/dev/null
-  done < <(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p')
-  return 0
+# ignored files that a build, an install or a tool makes again. Anything else ignored counts as work.
+REBUILDABLE='(^|/)(node_modules|bower_components|dist|build|out|target|coverage|test-results|playwright-report|cdk\.out|paraglide|Pods|DerivedData|__pycache__|\.?venv|_|[^/]*\.egg-info|\.(next|nuxt|output|turbo|expo|astro|svelte-kit|vercel|open-next|wrangler|serverless|lambda|cache|parcel-cache|gradle|cxx|build|swiftpm|pytest_cache|mypy_cache|ruff_cache|tox|nyc_output|DS_Store|eslintcache))(/|$)|(\.(tsbuildinfo|pyc|log)|/?junit\.xml)$'
+
+# working folders of the running processes; nothing when they can't be read
+process_dirs() {
+  if [[ -d /proc/self ]]; then readlink /proc/[0-9]*/cwd 2>/dev/null
+  else LC_ALL=en_US.UTF-8 lsof -w -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; fi || true
+}
+in_use() { [[ $'\n'$PROC_DIRS$'\n' == *$'\n'"$1"[$'\n/']* ]]; }
+
+# is one of these sessions (comma-separated) running? When the registry can't say, a day of silence stands in.
+any_open() {
+  local s age
+  for s in ${1//,/ }; do
+    [[ $s != - ]] || continue
+    [[ $s != "${CLAUDE_CODE_SESSION_ID:-}" ]] || return 0
+    session_proc "$s" >/dev/null && return 0
+    [[ $REG_OK == 1 ]] && continue
+    age=$(iso_age "$(last_entry "$s")")
+    [[ -n $age ]] && ((age >= GONE_AFTER)) || return 0
+  done
+  return 1
+}
+# has every one of these sessions been silent for a day? No transcript: can't tell, so no.
+all_gone() {
+  local s age
+  for s in ${1//,/ }; do
+    age=$(iso_age "$(last_entry "$s")")
+    [[ -n $age ]] && ((age >= GONE_AFTER)) || return 1
+  done
 }
 
-# remove worktrees that can go without losing anything: clean, pushed, untouched for an hour.
-# Ignored files in a removed worktree go with it. Own repo: .claude/worktrees/agent-*. Repos in director/repos: only worktrees under this project's scratchpad slug.
+# the first ignored path of checkout $1 that can't be rebuilt and isn't the same file in the main checkout $2
+ignored_work() {
+  local p
+  while IFS= read -r -d '' p; do
+    [[ $p =~ $REBUILDABLE || -L $1/${p%/} ]] && continue
+    [[ -n $2 && -f $1/$p ]] && cmp -s "$1/$p" "$2/$p" && continue
+    echo "$p"; return
+  done < <(git -C "$1" ls-files -o -i --exclude-standard --directory -z 2>/dev/null)
+}
+recent() { [[ -n $(find "$1" -path "$1/.git" -prune -o -mmin -60 -print -quit 2>/dev/null) ]]; }
+dirty() { local s; s=$(git -C "$1" status --porcelain -unormal 2>/dev/null) || return 0; [[ -n $s ]]; }
+
+# why worktree $1 (main checkout $2, sessions $3) must stay; nothing when it can go
+tree_keep() {
+  local i
+  if any_open "$3"; then echo "its session is open"
+  elif in_use "$1"; then echo "a running process works in it"
+  elif dirty "$1"; then echo "uncommitted changes"
+  elif ! wt_pushed "$1"; then echo "HEAD not pushed"
+  elif i=$(ignored_work "$1" "$2"); [[ -n $i ]]; then echo "ignored file $i can't be rebuilt"
+  elif recent "$1"; then echo "changed in the last hour"; fi
+}
+
+# why the clone at $1, inside scratchpad $2, must stay; nothing when all of it is on a remote outside the scratchpad
+clone_keep() {
+  local i u
+  if [[ -f $1/.git ]] && grep -q /worktrees/ "$1/.git"; then echo "it holds worktree $1"; return; fi
+  if dirty "$1"; then echo "uncommitted changes in $1"; return; fi
+  if git -C "$1" rev-parse -q --verify refs/stash >/dev/null; then echo "a stash in $1"; return; fi
+  i=$(git -C "$1" rev-list -n1 --branches HEAD --not --remotes 2>/dev/null) || i=unknown
+  [[ -z $i ]] || { echo "commits not pushed in $1"; return; }
+  for i in "$1"/.git/worktrees/*/; do [[ ! -d $i ]] || { echo "$1 has worktrees"; return; }; done
+  while read -r _ u; do
+    u=${u#file://}
+    [[ $u != "$2"/* && $u != .* ]] || { echo "the remote of $1 is in the scratchpad"; return; }
+  done < <(git -C "$1" config --get-regexp '^remote\..*\.url$')
+  i=$(ignored_work "$1" ""); [[ -z $i ]] || echo "ignored file $1/$i can't be rebuilt"
+}
+
+# why entry $1 of scratchpad $2 must stay; nothing when it can go
+scratch_keep() {
+  local p c why clones=()
+  if [[ -L $1 ]]; then return; fi
+  if in_use "$1"; then echo "a running process works in it"; return; fi
+  while IFS= read -r -d '' p; do
+    c=${p%/.git}
+    why=$(clone_keep "$c" "$2"); [[ -z $why ]] || { echo "$why"; return; }
+    clones+=("$c")
+  done < <(find "$1" -name node_modules -prune -o -name .git -prune -print0 2>/dev/null)
+  # a HEAD file outside .git is a bare repo
+  while IFS= read -r -d '' p; do
+    for c in ${clones[@]+"${clones[@]}"}; do [[ $p != "$c"/* ]] || continue 2; done
+    [[ ! ${p#"$2"/} =~ $REBUILDABLE ]] || continue
+    echo "it holds ${p#"$2"/}"; return
+  done < <(find "$1" \( -name node_modules -o -name .git \) -prune -o -type f ! -iname 'readme*' \
+    \( -name HEAD -o -name '.env*' -o -iname '*.md' -o -iname '*note*' -o -iname '*report*' -o -name '*.patch' -o -name '*.bundle' \) -print0 2>/dev/null)
+  if recent "$1"; then echo "changed in the last hour"; fi
+}
+
+keep() { kept=$((kept+1)); if [[ -n $dry || $kept -le 20 ]]; then echo "kept $1: $2"; fi; }
+gone() {
+  if [[ -n $dry ]]; then echo "would remove $1"
+  else mkdir -p "$ROOT/director"; printf '%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >> "$ROOT/director/prune.log"; fi
+}
+
+# Remove what this home's workers left behind and nobody can miss: worktrees in any repo, then the scratchpads of
+# sessions silent for a day (entries of 1 MB or more). scripts/home-trees says what is this home's; what it can't tie to a session stays.
 cmd_prune() {
-  local kept=0 removed=0 repo slug="/${ROOT//\//-}/" any=0
-  if in_git; then any=1; prune_repo "$ROOT" '*/.claude/worktrees/agent-*' 1; fi
-  if [[ -f $ROOT/director/repos ]]; then
-    any=1
-    while IFS= read -r repo || [[ -n $repo ]]; do
-      [[ $repo == '#'* || -z ${repo//[[:space:]]/} ]] && continue
-      [[ -d $repo ]] || { echo "skipped $repo: not a directory"; continue; }
-      prune_repo "$repo" "*$slug*" 0
-    done < "$ROOT/director/repos"
-  fi
-  [[ $any == 1 ]] || { echo "not a git repo and no director/repos"; return; }
-  echo "pruned $removed agent worktrees, kept $kept"
+  local dry="" kept=0 removed=0 cleared=0 others=0 ids found kind by repo wt main why br onremote e
+  [[ ${1:-} != --dry-run ]] || dry=1
+  PROC_DIRS=$(process_dirs); [[ -n $PROC_DIRS ]] || die "can't read the running processes' folders (lsof); nothing pruned"
+  export GIT_OPTIONAL_LOCKS=0  # looking at a worktree must not take its index lock
+  ids=$({ cut -f5,7 "$ROOT/director/workers.tsv" 2>/dev/null | tr '\t' '\n'
+    find "$REQ" -name 'R-*.md' -exec sed -n 's/^owner: //p' {} + 2>/dev/null
+    cut -f1 <<< "$REGISTRY" | sed 's/^./?&/'; } | sort -u) || true
+  found=$("$(dirname "${BASH_SOURCE[0]}")/home-trees" "$(projects_root)" "$ROOT" <<< "$ids") || die "home-trees failed; nothing pruned"
+  while IFS=$'\t' read -r kind by repo wt; do
+    [[ $kind != other ]] || others=$((others+1))
+    [[ $kind == tree ]] || continue
+    main=""; [[ $repo != */.git ]] || main=${repo%/.git}
+    why=$(tree_keep "$wt" "$main" "$by"); [[ -z $why ]] || { keep "$wt" "$why"; continue; }
+    br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    onremote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)
+    if [[ -z $dry ]]; then git -C "$repo" worktree remove "$wt" 2>/dev/null || { keep "$wt" "git worktree remove refused"; continue; }; fi
+    removed=$((removed+1)); gone "$wt"
+    [[ -z $dry && $by == - && -n $onremote && $br == worktree-agent-* ]] && git -C "$repo" branch -D "$br" >/dev/null
+  done <<< "$found"
+  while IFS=$'\t' read -r kind by wt; do
+    [[ $kind == scratch && -n $(ls -A "$wt" 2>/dev/null) ]] || continue
+    if any_open "$by" || ! all_gone "$by"; then continue; fi
+    for e in "$wt"/* "$wt"/.[!.]*; do
+      [[ -e $e || -L $e ]] || continue
+      [[ $(du -sk "$e" 2>/dev/null | cut -f1) -ge 1024 ]] || continue  # too small to matter, and maybe someone's evidence
+      why=$(scratch_keep "$e" "$wt"); [[ -z $why ]] || { keep "$e" "$why"; continue; }
+      if [[ -z $dry ]]; then rm -rf -- "${e:?}" 2>/dev/null || { keep "$e" "could not delete all of it"; continue; }; fi
+      cleared=$((cleared+1)); gone "$e"
+    done
+  done <<< "$found"
+  [[ -n $dry || $kept -le 20 ]] || echo "... and $((kept-20)) more kept (req prune --dry-run lists them)"
+  echo "${dry:+dry run: }pruned $removed worktrees and $cleared scratch entries, kept $kept; $others more worktrees in these repos are not tied to this home"
 }
 
 cmd_open() {
@@ -803,7 +906,7 @@ cmd_lint() {
 }
 
 cmd=${1:-}; shift || true
-case $cmd in adopt|asks|open|check|lint) load_registry ;; esac
+case $cmd in adopt|asks|open|check|lint|prune) load_registry ;; esac
 case $cmd in open|check|lint) load_terms ;; esac
 case $cmd in
   init) cmd_init ;;
@@ -818,7 +921,7 @@ case $cmd in
   asks) cmd_asks "$@" ;;
   rework) cmd_rework "$@" ;;
   stats) cmd_stats ;;
-  prune) cmd_prune ;;
+  prune) cmd_prune "$@" ;;
   open) cmd_open ;;
   show) cmd_show "$@" ;;
   check) cmd_check "$@" ;;

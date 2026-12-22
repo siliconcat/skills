@@ -435,16 +435,20 @@ out=$(req prune)
 [[ ! -d .claude/worktrees/agent-pushed ]] || fail "prune kept a clean pushed worktree: $out"
 git show-ref -q refs/heads/worktree-agent-pushed && fail "prune left the branch of a removed worktree"
 for n in dirty unpushed recent; do [[ -d .claude/worktrees/agent-$n ]] || fail "prune removed $n: $out"; done
-grep -q 'pruned 1 agent worktrees, kept 3' <<< "$out" || fail "prune summary: $out"
+grep -q 'pruned 1 worktrees and 0 scratch entries, kept 3' <<< "$out" || fail "prune summary: $out"
 
-# squash-merged worktrees, and worktrees in other repos listed in director/repos
+# squash-merged worktrees in other repos, under the scratchpad a worker's transcript records
+snap() { printf '{"type":"attachment","timestamp":"%s","attachment":{"snapshot":{"scratchpadDirectory":"%s"}}}\n' "$3" "$2" >> "$CLAUDE_CONFIG_DIR/projects/$4/$1.jsonl"; }  # SID DIR TIME PROJECT
+row() { printf '2026-01-01T00:00:00Z\t%s\tbuilder\t/x\t%s\tp1\tdir-1\n' "$1" "$1" >> "$N/director/workers.tsv"; }
+mkdir -p "$CLAUDE_CONFIG_DIR/projects/home" "$CLAUDE_CONFIG_DIR/projects/foreign"
 cd "$T"; N=$(mktemp -d); trap 'rm -rf "${T:?}" "${N:?}"' EXIT; mkdir -p "$N/director/requests/open"; touch "$N/DIRECTOR.md"; cd "$N"
-slug="${N//\//-}"
 R=$T/other; git init -q --bare "$R-origin.git"; git init -q "$R"; git -C "$R" symbolic-ref HEAD refs/heads/main; cd "$R"
 echo a > a; echo b > b; g add a b; g commit -q -m base; git remote add origin "$R-origin.git"; git push -q "$R-origin.git" HEAD:main 2>/dev/null; git fetch -q origin
 git remote set-head origin main >/dev/null
-printf '%s\n' '# comment' '' "$R" > "$N/director/repos"
-mine=$T/scratch/$slug/wt; other=$T/scratch/-some-other-project/wt; mkdir -p "$mine" "$other"
+mine=$T/claude-1/s/111/scratchpad; other=$T/claude-1/s/222/scratchpad; mkdir -p "$mine" "$other"
+row w-mine; snap w-mine "$mine" 2026-01-01T00:00:00Z home; snap w-foreign "$other" 2026-01-01T00:00:00Z foreign
+# reading another session's scratchpad path does not make it this home's
+printf '{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"see %s/foreign"}}\n' "$other" >> "$CLAUDE_CONFIG_DIR/projects/home/w-mine.jsonl"
 for n in squash stale dirty; do git worktree add -q -b "t-$n" "$mine/$n" origin/main 2>/dev/null; done
 git worktree add -q -b t-foreign "$other/foreign" origin/main 2>/dev/null
 for n in squash stale dirty; do (cd "$mine/$n" && echo "$n" > "f-$n" && g add . && g commit -q -m "$n"); done
@@ -457,11 +461,9 @@ find "$mine" "$other" -exec touch -h -t 202601010000 {} +; echo dirt > "$mine/di
 cd "$N"; out=$(req prune)
 [[ ! -d $mine/squash ]] || fail "squash-merged worktree kept: $out"
 for d in "$mine/stale" "$mine/dirty" "$other/foreign"; do [[ -d $d ]] || fail "prune removed $d: $out"; done
-grep -q "foreign" <<< "$out" && fail "prune looked at a foreign worktree: $out"
-grep -q "pruned 1 agent worktrees, kept 2" <<< "$out" || fail "other-repo prune summary: $out"
-git -C "$R" show-ref -q refs/heads/t-squash || fail "prune deleted a branch in a listed repo"
-rm -f director/repos; out=$(req prune)
-[[ $out == "not a git repo and no director/repos" ]] || fail "no-repos message: $out"
+grep -q "pruned 1 worktrees and 0 scratch entries, kept 2; 1 more worktrees in these repos are not tied" <<< "$out" || fail "other-repo prune summary: $out"
+git -C "$R" show-ref -q refs/heads/t-squash || fail "prune deleted a branch in another repo"
+has director/prune.log "/squash"
 
 # non-ASCII and renamed files, apostrophe repo path, patch-id landing
 cd "$R"
@@ -476,7 +478,6 @@ echo different > p-pidx; g add p-pidx; g commit -q -m "other pidx"; echo later >
 git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 find "$mine" -exec touch -h -t 202601010000 {} +
 RA="$T/it's #1 repo"; git clone -q "$R" "$RA"; git -C "$RA" worktree add -q -b t-apos "$mine/apos" origin/main; find "$mine/apos" -exec touch -h -t 202601010000 {} +
-printf '%s\n' "$R" "$RA" > "$N/director/repos"
 cd "$N"; out=$(req prune)
 for n in uni ren pidx; do [[ -d $mine/$n ]] || fail "prune removed $n: $out"; done
 [[ ! -d $mine/pid ]] || fail "patch-id landed worktree kept: $out"
@@ -488,6 +489,70 @@ git worktree add -q -b t-ws "$mine/ws" origin/main; (cd "$mine/ws" && printf 'p:
 printf 'p:\n  a: 1\n  b: 2\n' > y.yaml; g commit -qam nested; echo z > z; g add z; g commit -q -m z; echo zz > z; g commit -qam zz; git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 find "$mine/ws" -exec touch -h -t 202601010000 {} +
 cd "$N"; out=$(req prune); [[ -d $mine/ws ]] || fail "whitespace-only patch-id match removed: $out"
+
+# worktrees outside a scratchpad are this home's when a session's Bash call that names them was running as git made them
+W=$T/spots; mkdir -p "$W"; proj=$CLAUDE_CONFIG_DIR/projects
+call() { # SID PROJECT COMMAND: a Bash call from 10:00:00 to 10:00:05 UTC on 2026-01-02
+  jq -nc --arg c "$3" --arg d "$R" '{type:"assistant",timestamp:"2026-01-02T10:00:00.100Z",cwd:$d,message:{content:[{type:"tool_use",id:"t1",name:"Bash",input:{command:$c}}]}}' >> "$proj/$2/$1.jsonl"
+  jq -nc '{type:"user",timestamp:"2026-01-02T10:00:05.100Z",message:{content:[{type:"tool_result",tool_use_id:"t1",content:""}]}}' >> "$proj/$2/$1.jsonl"
+}
+spot() { # DIR HH:MM:SS (UTC, 2026-01-02): a pushed, idle worktree of $R that git made then
+  git -C "$R" worktree add -q --detach "$1" origin/main; find "$1" -exec touch -h -t 202601010000 {} +
+  TZ=UTC touch -t "20260102${2:0:2}${2:3:2}.${2:6:2}" "$(git -C "$1" rev-parse --absolute-git-dir)/commondir"
+}
+spot "$T/other-topic" 10:00:03; spot "$R/.claude/worktrees/topic" 10:00:03; spot "$W/sub" 10:00:03
+row w-sib; call w-sib home 'git worktree add ../other-topic && D=.claude/worktrees; git worktree add "$D/topic"'
+mkdir -p "$proj/home/w-sib/subagents"; call w-sib/subagents/agent-a1 home "git worktree add $W/sub"
+spot "$W/late" 11:00:00; row w-late; call w-late home "git worktree add $W/late"            # named, but made at another time
+spot "$W/unnamed" 10:00:03; row w-un; call w-un home 'git worktree add "$DIR"; ls unnamed-2'  # made then, but not named
+spot "$W/theirs" 10:00:03; call w-foreign foreign "git worktree add $W/theirs"              # another home's session
+out=$(req prune)
+for d in "$T/other-topic" "$R/.claude/worktrees/topic" "$W/sub"; do [[ ! -d $d ]] || fail "worktree $d not tied to its session: $out"; done
+for d in late unnamed theirs; do [[ -d $W/$d ]] || fail "removed $d, which nothing ties to this home: $out"; done
+
+# a running process, ignored files that can't be rebuilt, and an open session keep a worktree
+for n in busy env notes built same; do git -C "$R" worktree add -q --detach "$mine/$n" origin/main; done
+printf '%s\n' '.env*' notes/ node_modules/ > "$R/.git/info/exclude"
+echo K=1 > "$mine/env/.env.local"; mkdir "$mine/notes/notes"; echo n > "$mine/notes/notes/a"; mkdir "$mine/built/node_modules"; echo j > "$mine/built/node_modules/x"
+echo K=2 > "$R/.env"; echo K=2 > "$mine/same/.env"
+for n in busy env notes built same; do find "$mine/$n" -exec touch -h -t 202601010000 {} +; done
+(cd "$mine/busy" && exec sleep 60) & busy=$!
+until [[ $(req prune --dry-run) == *"$mine/busy: a running process works in it"* ]]; do kill -0 $busy || fail "never saw the running process"; done
+out=$(req prune --dry-run); [[ -d $mine/built && $out == *"would remove "*"/built"* && $out == *"dry run: pruned 2"* ]] || fail "dry run: $out"
+out=$(req prune); kill $busy; wait $busy 2>/dev/null || true
+for n in busy env notes; do [[ -d $mine/$n ]] || fail "prune removed $n: $out"; done
+for n in built same; do [[ ! -d $mine/$n ]] || fail "prune kept $n: $out"; done
+grep -q "/env: ignored file .env.local can't be rebuilt" <<< "$out" || fail "ignored file not named: $out"
+live=$T/claude-1/s/333/scratchpad; mkdir -p "$live"; row w-live; snap w-live "$live" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" home
+git -C "$R" worktree add -q --detach "$live/wt" origin/main; big() { dd if=/dev/zero of="$1" bs=1048576 count=2 2>/dev/null; }; big "$live/download.zip"
+find "$live" -exec touch -h -t 202601010000 {} +
+out=$(CLAUDE_CODE_SESSION_ID=not-listed req prune); [[ -d $live/wt ]] || fail "no registry, and a session active today was taken as finished: $out"
+mkdir -p "$CLAUDE_CONFIG_DIR/sessions"; printf '{"sessionId":"w-live","pid":%s,"status":"idle"}\n' $$ > "$CLAUDE_CONFIG_DIR/sessions/live.json"
+snap w-live "$live" 2026-01-01T00:00:00Z home  # silence does not matter while it runs
+out=$(req prune); [[ -d $live/wt && -f $live/download.zip ]] || fail "touched the scratchpad of an open session: $out"
+grep -q "/wt: its session is open" <<< "$out" || fail "open session not named: $out"
+rm "$CLAUDE_CONFIG_DIR/sessions/live.json"
+
+# the scratchpad of a session silent for a day, in the older form (its path names home and session): builds, downloads and
+# pushed clones go; unsaved git work, notes, .env files and small files stay
+old=$T/claude-1/$(pwd -P | sed 's/[^A-Za-z0-9-]/-/g')/w-old/scratchpad; mkdir -p "$old"/{build,noted,envd}; row w-old
+printf '{"type":"user","timestamp":"2026-01-01T00:00:00Z"}\n' > "$proj/home/w-old.jsonl"
+for n in build/x noted/x envd/x download.zip; do big "$old/$n"; done
+echo n > "$old/noted/findings.md"; echo K=1 > "$old/envd/.env"; echo q > "$old/query.sql"
+for n in pushed commit branch stash dirty; do git clone -q "$R-origin.git" "$old/c-$n" -b main; big "$old/c-$n/.git/pad"; done
+(cd "$old/c-commit" && g commit -q --allow-empty -m local); (cd "$old/c-branch" && git checkout -q -b b && g commit -q --allow-empty -m local && git checkout -q main)
+(cd "$old/c-stash" && echo s > a && g stash -q); echo d > "$old/c-dirty/new"
+git init -q --bare "$old/bare.git"; big "$old/bare.git/pad"
+git init -q "$old/norem"; (cd "$old/norem" && g commit -q --allow-empty -m x); big "$old/norem/.git/pad"
+git clone -q "$R" "$old/holds" ; big "$old/holds/.git/pad"; git -C "$old/holds" worktree add -q --detach "$W/of-holds"
+find "$old" -exec touch -h -t 202601010000 {} +; big "$old/fresh.zip"
+req prune > /dev/null; out=$(req prune)
+for n in build download.zip c-pushed; do [[ ! -e $old/$n ]] || fail "scratch $n not cleared: $out"; done
+for n in noted/findings.md envd/.env query.sql c-commit c-branch c-stash c-dirty bare.git norem holds fresh.zip; do [[ -e $old/$n ]] || fail "scratch $n lost: $out"; done
+# a session nobody can date, and one this home doesn't know, keep everything
+nodate=$T/claude-1/s/444/scratchpad; mkdir -p "$nodate"; big "$nodate/z"; big "$other/z"; row w-nodate; snap w-nodate "$nodate" "" home
+find "$nodate" "$other" -exec touch -h -t 202601010000 {} +
+out=$(req prune); [[ -f $nodate/z && -f $other/z ]] || fail "cleared an undated or foreign scratchpad: $out"
 
 
 # link: the fixed path points at these scripts, and a real folder there is left alone
