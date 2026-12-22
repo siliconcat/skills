@@ -490,9 +490,9 @@ git init -q "$N"; rm -rf "${mine:?}"; git -C "$R" worktree prune; mkdir "$mine";
 printf '%s\n' node_modules/ '.env*' '*.md' /out/ > "$R/.gitignore"; echo 1 > "$R/p1"; g -C "$R" add .gitignore p1; g -C "$R" commit -qm ignore
 git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin
 add() { git -C "$R" worktree add -q --detach "$1" origin/main; }
-for n in free hidden locked rebase recent busy env note report repo unread café; do add "$mine/$n"; done
+for n in free hidden locked rebase recent busy env md note report repo unread café; do add "$mine/$n"; done
 mkdir -p "$mine/free/node_modules/x" "$mine/free/out" "$mine"/{note,report,repo,unread}/out
-touch "$mine"/free/node_modules/x/{.env,notes.md,report.html} "$mine/free/out/app.js" "$mine/env/.env.local" "$mine/note/out/notes.txt" "$mine/report/out/Report.html"
+touch "$mine"/free/node_modules/x/{.env,notes.md,report.html} "$mine/free/out/app.js" "$mine/env/.env.local" "$mine/md/plan.md" "$mine/note/out/notes.txt" "$mine/report/out/Report.html"
 echo changed > "$mine/hidden/a"; git -C "$mine/hidden" update-index --skip-worktree a
 git -C "$R" worktree lock "$mine/locked"; mkdir "$(git -C "$mine/rebase" rev-parse --absolute-git-dir)/rebase-merge"
 git init -q "$mine/repo/out/r"; cp -R "$mine/free" "$mine/copy"; git clone -q "$R" "$mine/clone"; mkdir "$mine/plain"
@@ -511,6 +511,7 @@ rebase|rebase-merge
 recent|last hour
 busy|a process uses it
 env|ignored .env.local
+md|ignored plan.md
 note|ignored out/notes.txt
 report|ignored out/Report.html
 repo|ignored out/r/
