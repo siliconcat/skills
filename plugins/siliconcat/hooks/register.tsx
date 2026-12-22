@@ -16,7 +16,7 @@ const KEPT_SESSIONS = 50
 const LINK_PRINTS = /^director scripts: \/.+ -> \//m
 
 // req (linked there by the skill) finds the project's request store from the session's directory and prints nothing outside one.
-// --mine: this session's requests and orphaned ones, not the other director sessions' sharing the folder.
+// --mine: only this session's requests, so directors sharing the folder never show the same ask; an orphaned one's show once adopted.
 const reqAsks = (sessionId: string) => [
   'bash',
   '-c',

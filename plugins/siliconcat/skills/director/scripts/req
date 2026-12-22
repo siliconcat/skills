@@ -33,7 +33,7 @@ req ask ID TEXT [--yes-no] | ID --done [N|TEXT]
                                   req asks lists the request's), --done TEXT the first open ask with exactly that text
 req asks [--mine]                 open asks of open requests: id, since (UTC), text, yes-no|open, tab-separated;
                                   the text of an orphaned request's ask starts with "[orphaned] ";
-                                  --mine only those of requests this session owns (CLAUDE_CODE_SESSION_ID) and orphaned ones
+                                  --mine only those of requests this session owns (CLAUDE_CODE_SESSION_ID)
 req rework ID WORKER WHY          record a round of rework: a failed verify, a user correction, a reopen
 req stats                         closed requests without rework, and rework rounds by role
 req prune                         remove worktrees (own repo agent-*, repos in director/repos under this project's scratchpad) that are clean, pushed or squash-merged, untouched for an hour
@@ -464,7 +464,7 @@ cmd_ask() {
 }
 
 # open asks of open requests, one per line: id, since (UTC), text, yes-no or open, tab-separated;
-# --mine: only those of requests this session owns, and orphaned ones
+# --mine: only those of requests this session owns
 cmd_asks() {
   local f mark mine=0
   case ${1:-} in
@@ -475,7 +475,7 @@ cmd_asks() {
   for f in "$REQ"/open/R-*.md; do
     [[ -f $f ]] || continue
     grep -q '^- \[ \] ' "$f" || continue
-    [[ $mine == 0 || $(owner_mark "$f") == mine || $(owner_state "$f") == gone* ]] || continue
+    [[ $mine == 0 || $(owner_mark "$f") == mine ]] || continue
     # the band parses these columns, so an orphaned request's asks say so in the text
     mark=""; [[ $(owner_state "$f") == gone* ]] && mark="[orphaned] "
     ID=$(basename "$f" .md) MARK=$mark perl -ne 'print "$ENV{ID}\t$1\t$ENV{MARK}$3\t", ($2 ? "yes-no" : "open"), "\n" if /^- \[ \] ([0-9TZ:-]*)( \(yes-no\))?: (.*)/' "$f"

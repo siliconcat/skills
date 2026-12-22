@@ -295,12 +295,12 @@ req ask "$g" "pick a name" > /dev/null; req ask "$i" "merge it?" --yes-no > /dev
 out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req asks)
 grep -qE "^$g	[0-9TZ:-]+	\[orphaned\] pick a name	open\$" <<< "$out" || fail "an orphaned request's ask is not marked: $out"
 grep -qE "^$i	[0-9TZ:-]+	merge it\?	yes-no\$" <<< "$out" || fail "an idle request's ask changed: $out"
-# --mine: the viewer's own requests and orphaned ones, not another live session's
+# --mine: the viewer's own requests only, neither another live session's nor an orphaned one
 m=$(echo "mine ask - [ ] x" | CLAUDE_CODE_SESSION_ID=sess-viewer req new)
 CLAUDE_CODE_SESSION_ID=sess-viewer req ask "$m" "my question" > /dev/null
 out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req asks --mine)
 grep -qE "^$m	[0-9TZ:-]+	my question	open\$" <<< "$out" || fail "--mine lost the session's own ask: $out"
-grep -qE "^$g	[0-9TZ:-]+	\[orphaned\] pick a name	open\$" <<< "$out" || fail "--mine lost an orphaned ask: $out"
+grep -q "^$g	" <<< "$out" && fail "--mine showed an orphaned ask: $out"
 grep -q "^$i	" <<< "$out" && fail "--mine showed another live session's ask: $out"
 CLAUDE_CODE_SESSION_ID= req asks --mine > /dev/null 2>&1 && fail "--mine without a session id was accepted"
 req asks --bogus > /dev/null 2>&1 && fail "an unknown asks option was accepted"
@@ -311,6 +311,8 @@ grep -qE "($i|$e|$b) is orphaned" <<< "$out" && fail "lint called a request of a
 # adopt takes an orphaned request without --force and refuses an ended or idle one; two adopters at once: one wins
 out=$(CLAUDE_CODE_SESSION_ID=sess-viewer req adopt "$g") || fail "adopt refused an orphaned request"
 grep -q "orphaned: owner gone 3d" <<< "$out" || fail "adopt output: $out"
+out=$(CLAUDE_CODE_SESSION_ID=sess-viewer PATH=$L/bin:$PATH req asks --mine)
+grep -qE "^$g	[0-9TZ:-]+	pick a name	open\$" <<< "$out" || fail "an adopted request's ask is not the adopter's: $out"
 CLAUDE_CODE_SESSION_ID=sess-viewer req adopt "$e" 2>/dev/null && fail "adopt took an ended session's request without --force"
 CLAUDE_CODE_SESSION_ID=sess-viewer req adopt "$i" 2>/dev/null && fail "adopt took an idle session's request without --force"
 aps=(); for who in sess-a sess-b sess-c; do (CLAUDE_CODE_SESSION_ID=$who req adopt "$w" > "$L/adopt-$who" 2>&1 && echo 0 > "$L/rc-$who" || echo 1 > "$L/rc-$who") & aps+=("$!"); done; wait "${aps[@]}" || true
