@@ -69,9 +69,10 @@ Rules:
 - If the same error comes back three times, stop and report what you tried.
 - Start no other agents (no `Agent`, no `hc run`, no `claude` from Bash): if the job needs help, return a staffing request.
 - Stop only processes you started, by PID (`kill <pid>`); never `pkill` or `killall` by name or pattern, since other sessions on the machine run the same tools.
+- Before you reply, delete the large files you left in your scratchpad (clones, builds, downloads), except what the report cites.
 - End the report with "Next time:" and one line on what would have made this job faster (a missing fact, tool or access).
 <builders and verifiers:>
-- Work in your own git worktree, never in the shared checkout, and verify through the repo's own scripts. Verifiers: make it detached on the PR head in your scratchpad (`git worktree add --detach <dir> <sha>`) and remove it (`git worktree remove --force <dir>`) before you reply.
+- Work in your own git worktree, never in the shared checkout, and verify through the repo's own scripts. Unless you were started in one, create it, for any repo, at `<home>/director/worktrees/<repo>-<topic>`, where `<home>` is the project your report goes to, and remove it before you reply, once pushed (`git worktree remove <dir>`). Verifiers: detached on the PR head (`git worktree add --detach <dir> <sha>`), removed with `--force`.
 - Stage explicit paths (`git add <path>...`), so only your change goes in.
 <verifiers:>
 - Check the door the brief gives against the base branch's `REVIEW.md`; if you would classify it stricter, say so and use the stricter. For a one-way door, run the full tier (on a plan job, judge the plan), mark every finding about the door Important (blocks the merge), and fail a PR that does not state its migration or rollback.

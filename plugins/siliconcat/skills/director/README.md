@@ -45,7 +45,7 @@ In a terminal of the Herdr app or a pane of the standalone `herdr` server, worke
 
 Optional: with [savvy-progress](https://github.com/johnnyvizz/claude-kit) installed, Claude Code workers report their steps as a progress bar. Agent teams (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`) should stay off: the director's workers are subagents.
 
-Needs `bash`, `git`, `jq` and `perl`; with git older than 2.39, `req prune` can't tell a squash-merged worktree from an unpushed one and keeps it; `gh` and a `~/.netrc` for Jira let `req check` read the live state of PRs, CI runs and tickets.
+Needs `bash`, `git`, `jq` and `perl`, and `lsof` for `req prune`, which sees only your own processes, not those of root (`sudo`) or other users; with git older than 2.39, `req prune` can't tell a squash-merged worktree from an unpushed one and keeps it; `gh` and a `~/.netrc` for Jira let `req check` read the live state of PRs, CI runs and tickets.
 
 ## Develop
 

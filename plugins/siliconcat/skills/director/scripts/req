@@ -36,7 +36,11 @@ req asks [--mine]                 open asks of open requests: id, since (UTC), t
                                   --mine only those of requests this session owns (CLAUDE_CODE_SESSION_ID)
 req rework ID WORKER WHY          record a round of rework: a failed verify, a user correction, a reopen
 req stats                         closed requests without rework, and rework rounds by role
-req prune                         remove worktrees (own repo agent-*, repos in director/repos under this project's scratchpad) that are clean, pushed or squash-merged, untouched for an hour
+req prune                         remove worktrees in director/worktrees/ (any repo's) and this repo's agent-* ones that are clean, pushed or
+                                  squash-merged and untouched for an hour; in director/worktrees/ also unlocked, unused by your own
+                                  processes (it can't see those of root, as with sudo, or of other users) and with no ignored .env*,
+                                  note or report outside node_modules. What it can't check stays
+req scratch                       the three largest scratchpads on this Mac, any project's, with size and last change. Deletes nothing; takes a minute
 req open                          one line per open request: mine, other:<session> or unowned (made before owners);
                                   the owner's state: live (its process is running a turn), idle <age> (its process waits),
                                   ended <age> (no process, active under a day ago), gone <age> (no process, silent over a
@@ -540,27 +544,38 @@ where_of() {
   return 0
 }
 
+# the patch-id of the diff from $2 to $3 in $1; fails when any part of it fails
+wt_patch() { git -C "$1" diff --no-renames "$2" "$3" 2>/dev/null | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1; }
+
 # pushed = on a remote branch; or landed by squash: the files it changed match origin's default branch, or its whole
 # diff is the diff of one commit there (patch-id). Any error means not pushed.
 wt_pushed() {
-  local wt=$1 def base f pid c files=()
-  [[ -n $(git -C "$wt" branch -r --contains HEAD 2>/dev/null) ]] && return 0
-  def=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)
+  local wt=$1 def base f pid c list rc=0 files=()
+  c=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null) || return 1
+  [[ -z $c ]] || return 0
+  # 1: origin/HEAD is not set
+  def=$(git -C "$wt" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || { [[ $? == 1 ]] || return 1; def=origin/main; }
   base=$(git -C "$wt" merge-base HEAD "$def" 2>/dev/null) || return 1
   while IFS= read -r -d '' f; do files+=(":(literal)$f"); done \
-    < <(git -C "$wt" diff --no-renames --name-only -z "$base" HEAD 2>/dev/null)
-  if [[ ${#files[@]} -gt 0 ]] && git -C "$wt" diff --quiet HEAD "$def" -- "${files[@]}" 2>/dev/null; then return 0; fi
-  pid=$(git -C "$wt" diff --no-renames "$base" HEAD 2>/dev/null | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1) || return 1
-  [[ -n $pid ]] || return 1
-  while IFS= read -r c; do
-    [[ $(git -C "$wt" diff --no-renames "$c^" "$c" 2>/dev/null | git patch-id --verbatim 2>/dev/null | cut -d' ' -f1) == "$pid" ]] && return 0
-  done < <(git -C "$wt" rev-list --no-merges --max-count=1000 "$base..$def" 2>/dev/null)
+    < <(git -C "$wt" diff --no-renames --name-only -z "$base" HEAD 2>/dev/null && printf '//complete\0')
+  [[ ${#files[@]} -gt 0 && ${files[${#files[@]}-1]} == ':(literal)//complete' ]] || return 1
+  unset "files[${#files[@]}-1]"
+  [[ ${#files[@]} -gt 0 ]] || return 1
+  git -C "$wt" diff --quiet HEAD "$def" -- "${files[@]}" 2>/dev/null || rc=$?
+  [[ $rc != 0 ]] || return 0
+  [[ $rc == 1 ]] || return 1  # 1: they differ; anything else is an error
+  pid=$(wt_patch "$wt" "$base" HEAD) && [[ -n $pid ]] || return 1
+  list=$(git -C "$wt" rev-list --no-merges --max-count=1000 "$base..$def" 2>/dev/null) || return 1
+  for c in $list; do
+    c=$(wt_patch "$wt" "$c^" "$c") || return 1
+    [[ $c != "$pid" ]] || return 0
+  done
   return 1
 }
 
-# prune_repo REPO FILTER-GLOB DELETE-BRANCHES: remove clean, pushed, idle worktrees of REPO whose path matches the glob
+# prune_repo REPO FILTER-GLOB: remove clean, pushed, idle worktrees of REPO whose path matches the glob, and their branches
 prune_repo() {
-  local repo=$1 pat=$2 delbr=$3 wt br onremote
+  local repo=$1 pat=$2 wt br onremote
   while IFS= read -r wt; do
     # shellcheck disable=SC2053
     [[ $wt == $pat && -d $wt ]] || continue
@@ -570,26 +585,76 @@ prune_repo() {
     br=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
     onremote=$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)
     git -C "$repo" worktree remove "$wt" && removed=$((removed+1))
-    [[ $delbr == 1 && -n $onremote && $br == worktree-agent-* ]] && git -C "$repo" branch -D "$br" >/dev/null
+    [[ -n $onremote && $br == worktree-agent-* ]] && git -C "$repo" branch -D "$br" >/dev/null
   done < <(git -C "$repo" worktree list --porcelain | sed -n 's/^worktree //p')
   return 0
 }
 
-# remove worktrees that can go without losing anything: clean, pushed, untouched for an hour.
-# Ignored files in a removed worktree go with it. Own repo: .claude/worktrees/agent-*. Repos in director/repos: only worktrees under this project's scratchpad slug.
+# why folder $1 of director/worktrees must stay; nothing when it can go. $2: what lsof says this user's processes have open;
+# those of root (sudo) and other users are not looked at. A check that fails is
+# a reason to stay, and so is a warning, which is why stderr is read too.
+wt_keep() {
+  local wt=$1 adm common top list out f
+  local -x LC_ALL=C GIT_OPTIONAL_LOCKS=0
+  # lsof writes other characters as escapes, so a process of the user's in there would be missed
+  [[ $wt != *[!\ -~]* && $wt != *\\* ]] || { echo "unusual characters in its path"; return; }
+  { adm=$(git -C "$wt" rev-parse --absolute-git-dir) && common=$(git -C "$wt" rev-parse --git-common-dir) && top=$(git -C "$wt" rev-parse --show-toplevel) \
+    && list=$(git -C "$wt" worktree list --porcelain); } 2>/dev/null || { echo "git can't read it"; return; }
+  # only a linked worktree has a commondir file; a symlink or a plain folder has another toplevel, a copy is not in the list
+  [[ $top == "$wt" && -f $adm/commondir && $'\n'$list$'\n' == *$'\nworktree '"$wt"$'\n'* ]] || { echo "not a linked worktree"; return; }
+  # git empties the git dir too, through symlinks: it must really be in the repo's worktrees/ and hold none
+  [[ $(cd "$adm" && pwd -P) == "$(cd "$common" && pwd -P)/worktrees/${adm##*/}" ]] && out=$(find "$adm" -type l -print -quit 2>&1) && [[ -z $out ]] \
+    || { echo "its git dir has symlinks"; return; }
+  # an operation in progress can leave status clean
+  for f in locked rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG sequencer; do [[ ! -e $adm/$f ]] || { echo "$f"; return; }; done
+  out=$(git -C "$wt" status --porcelain --untracked-files=normal --ignore-submodules=none 2>&1) && [[ -z $out ]] || { echo "uncommitted changes"; return; }
+  # status is silent about files marked skip-worktree or assume-unchanged
+  out=$(git -C "$wt" ls-files -v 2>&1) && [[ $'\n'$out != *$'\n'[!H]* ]] || { echo "files hidden from git status"; return; }
+  wt_pushed "$wt" || { echo "HEAD not pushed"; return; }
+  # a path ending in / is a repository of its own
+  out=$(git -C "$wt" ls-files -o -i --exclude-standard -z 2>&1 \
+    | perl -0ne 'chomp; print "$_\n" if !m{(^|/)node_modules/} && m{/\z|(^|/)\.env|\.md\z|note|report}i') || { echo "can't list its ignored files"; return; }
+  [[ -z $out ]] || { echo "ignored ${out%%$'\n'*}"; return; }
+  out=$(find "$wt" -mmin -60 -print -quit 2>&1) && [[ -z $out ]] || { echo "changed in the last hour, or not all readable"; return; }
+  f=0; grep -qiF -- "$wt/" <<< "$2" || f=$?
+  [[ $f == 1 ]] || echo "one of your processes uses it"
+}
+
+# Remove worktrees that can go without losing work: this repo's .claude/worktrees/agent-*, and those of any repo in
+# director/worktrees/, where workers create theirs: being there is what makes a worktree this home's.
 cmd_prune() {
-  local kept=0 removed=0 repo slug="/${ROOT//\//-}/" any=0
-  if in_git; then any=1; prune_repo "$ROOT" '*/.claude/worktrees/agent-*' 1; fi
-  if [[ -f $ROOT/director/repos ]]; then
-    any=1
-    while IFS= read -r repo || [[ -n $repo ]]; do
-      [[ $repo == '#'* || -z ${repo//[[:space:]]/} ]] && continue
-      [[ -d $repo ]] || { echo "skipped $repo: not a directory"; continue; }
-      prune_repo "$repo" "*$slug*" 0
-    done < "$ROOT/director/repos"
+  local kept=0 removed=0 dir=$ROOT/director/worktrees wt why repo open=""
+  if [[ -n $(ls -A "$dir" 2>/dev/null) ]]; then
+    dir=$(cd "$dir" && pwd -P)
+    open=$(lsof -nP -u "$(id -u)" -Fpn 2>&1) && [[ $'\n'$open == *$'\n'"p$$"$'\n'* && $open != *lsof:* ]] \
+      || die "lsof can't list what your processes have open; nothing pruned"
+    open=$(sed 's/$/\//' <<< "$open")
   fi
-  [[ $any == 1 ]] || { echo "not a git repo and no director/repos"; return; }
+  if in_git; then prune_repo "$ROOT" '*/.claude/worktrees/agent-*'; fi
+  if [[ -n $open && $dir != "$(cd "$ROOT" && pwd -P)/director/worktrees" ]]; then echo "skipped director/worktrees: it is behind a symlink"; open=""; fi
+  if [[ -n $open ]]; then
+    for wt in "$dir"/* "$dir"/.[!.]*; do
+      [[ -d $wt ]] || continue
+      why=$(wt_keep "$wt" "$open") || why="a check failed"
+      if [[ -z $why ]]; then
+        repo=$(git -C "$wt" rev-parse --git-common-dir) && git -C "$repo" worktree remove "$wt" && { removed=$((removed+1)); continue; }
+        why="git worktree remove refused"
+      fi
+      echo "kept $wt: $why"; kept=$((kept+1))
+    done
+  fi
   echo "pruned $removed agent worktrees, kept $kept"
+}
+
+# The path of a scratchpad doesn't say which project made it, so this covers them all and says so.
+cmd_scratch() {
+  local base kb pad new line=""
+  base=$(cd "${CLAUDE_CODE_TMPDIR:-/tmp}/claude-$(id -u)" 2>/dev/null && pwd -P) || return 0
+  while read -r kb pad; do
+    new=$(perl -MFile::Find -e 'my $n = 0; find(sub { my $m = (lstat)[9]; $n = $m if $m && $m > $n }, $ARGV[0]); print $n' "$pad" 2>/dev/null)
+    line+="${line:+; }$pad $(awk -v k="$kb" 'BEGIN {printf "%.1f GB", k / 1048576}'), last changed $(ago $(($(date +%s) - ${new:-0}))) ago"
+  done < <(du -sk "$base"/*/scratchpad "$base"/*/*/scratchpad 2>/dev/null | sort -rn | head -3)
+  [[ -z $line ]] || echo "largest scratchpads on this Mac, any project's: $line"
 }
 
 cmd_open() {
@@ -819,6 +884,7 @@ case $cmd in
   rework) cmd_rework "$@" ;;
   stats) cmd_stats ;;
   prune) cmd_prune ;;
+  scratch) cmd_scratch ;;
   open) cmd_open ;;
   show) cmd_show "$@" ;;
   check) cmd_check "$@" ;;

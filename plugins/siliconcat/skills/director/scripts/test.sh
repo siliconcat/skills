@@ -20,6 +20,7 @@ printf '{ "hooks": {} }\n' > .codex/hooks.json
 
 req init > /dev/null
 git check-ignore -q DIRECTOR.md || fail "DIRECTOR.md not excluded"
+git check-ignore -q director/worktrees/x || fail "director/worktrees not excluded"
 git check-ignore -q .claude/agents/builder.md || fail "role file not excluded"
 git check-ignore -q .codex/agents/verifier.toml || fail "Codex role file not excluded"
 git check-ignore -q .codex/hooks.json || fail "Codex hooks not excluded"
@@ -439,14 +440,12 @@ git show-ref -q refs/heads/worktree-agent-pushed && fail "prune left the branch 
 for n in dirty unpushed recent; do [[ -d .claude/worktrees/agent-$n ]] || fail "prune removed $n: $out"; done
 grep -q 'pruned 1 agent worktrees, kept 3' <<< "$out" || fail "prune summary: $out"
 
-# squash-merged worktrees, and worktrees in other repos listed in director/repos
+# squash-merged worktrees of another repo, in director/worktrees; one elsewhere is not looked at
 cd "$T"; N=$(mktemp -d); trap 'rm -rf "${T:?}" "${N:?}"' EXIT; mkdir -p "$N/director/requests/open"; touch "$N/DIRECTOR.md"; cd "$N"
-slug="${N//\//-}"
 R=$T/other; git init -q --bare "$R-origin.git"; git init -q "$R"; git -C "$R" symbolic-ref HEAD refs/heads/main; cd "$R"
 echo a > a; echo b > b; g add a b; g commit -q -m base; git remote add origin "$R-origin.git"; git push -q "$R-origin.git" HEAD:main 2>/dev/null; git fetch -q origin
 git remote set-head origin main >/dev/null
-printf '%s\n' '# comment' '' "$R" > "$N/director/repos"
-mine=$T/scratch/$slug/wt; other=$T/scratch/-some-other-project/wt; mkdir -p "$mine" "$other"
+mine=$N/director/worktrees; other=$T/scratch/wt; mkdir -p "$mine" "$other"
 for n in squash stale dirty; do git worktree add -q -b "t-$n" "$mine/$n" origin/main 2>/dev/null; done
 git worktree add -q -b t-foreign "$other/foreign" origin/main 2>/dev/null
 for n in squash stale dirty; do (cd "$mine/$n" && echo "$n" > "f-$n" && g add . && g commit -q -m "$n"); done
@@ -461,9 +460,7 @@ cd "$N"; out=$(req prune)
 for d in "$mine/stale" "$mine/dirty" "$other/foreign"; do [[ -d $d ]] || fail "prune removed $d: $out"; done
 grep -q "foreign" <<< "$out" && fail "prune looked at a foreign worktree: $out"
 grep -q "pruned 1 agent worktrees, kept 2" <<< "$out" || fail "other-repo prune summary: $out"
-git -C "$R" show-ref -q refs/heads/t-squash || fail "prune deleted a branch in a listed repo"
-rm -f director/repos; out=$(req prune)
-[[ $out == "not a git repo and no director/repos" ]] || fail "no-repos message: $out"
+git -C "$R" show-ref -q refs/heads/t-squash || fail "prune deleted a branch in another repo"
 
 # non-ASCII and renamed files, apostrophe repo path, patch-id landing
 cd "$R"
@@ -478,7 +475,6 @@ echo different > p-pidx; g add p-pidx; g commit -q -m "other pidx"; echo later >
 git push -q "$R-origin.git" HEAD:main; git fetch -q origin
 find "$mine" -exec touch -h -t 202601010000 {} +
 RA="$T/it's #1 repo"; git clone -q "$R" "$RA"; git -C "$RA" worktree add -q -b t-apos "$mine/apos" origin/main; find "$mine/apos" -exec touch -h -t 202601010000 {} +
-printf '%s\n' "$R" "$RA" > "$N/director/repos"
 cd "$N"; out=$(req prune)
 for n in uni ren pidx; do [[ -d $mine/$n ]] || fail "prune removed $n: $out"; done
 [[ ! -d $mine/pid ]] || fail "patch-id landed worktree kept: $out"
@@ -491,6 +487,105 @@ printf 'p:\n  a: 1\n  b: 2\n' > y.yaml; g commit -qam nested; echo z > z; g add 
 find "$mine/ws" -exec touch -h -t 202601010000 {} +
 cd "$N"; out=$(req prune); [[ -d $mine/ws ]] || fail "whitespace-only patch-id match removed: $out"
 
+# each guard of director/worktrees on its own: every worktree here is clean, pushed and old but for the one thing in its name
+git init -q "$N"; rm -rf "${mine:?}"; git -C "$R" worktree prune; mkdir "$mine"; old() { find "$@" -exec touch -h -t 202601010000 {} +; }
+printf '%s\n' node_modules/ '.env*' '*.md' /out/ > "$R/.gitignore"; echo 1 > "$R/p1"; g -C "$R" add .gitignore p1; g -C "$R" commit -qm ignore
+git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin
+add() { git -C "$R" worktree add -q --detach "$1" origin/main; }
+for n in free hidden locked rebase recent busy env md note report repo unread café merge pick revert bisect seq admin inner; do add "$mine/$n"; done
+mkdir -p "$mine/free/node_modules/x" "$mine/free/out" "$mine"/{note,report,repo,unread}/out
+touch "$mine"/free/node_modules/x/{.env,notes.md,report.html} "$mine/free/out/app.js" "$mine/env/.env.local" "$mine/md/plan.md" "$mine/note/out/notes.txt" "$mine/report/out/Report.html"
+echo changed > "$mine/hidden/a"; git -C "$mine/hidden" update-index --skip-worktree a
+git -C "$R" worktree lock "$mine/locked"; mkdir "$(git -C "$mine/rebase" rev-parse --absolute-git-dir)/rebase-merge"
+git init -q "$mine/repo/out/r"; cp -R "$mine/free" "$mine/copy"; git clone -q "$R" "$mine/clone"; mkdir "$mine/plain"
+add "$other/linked"; ln -s "$other/linked" "$mine/link"; mkdir "$mine/broken"; echo "gitdir: $T/nowhere" > "$mine/broken/.git"
+# conflicts resolved to our side: status is clean, the operation is not finished
+gd() { git -C "$mine/$1" rev-parse --absolute-git-dir; }
+git -C "$R" worktree add -q --detach "$other/side" origin/main~1; (cd "$other/side" && echo side > p1 && g add p1 && g commit -qm side); side=$(git -C "$other/side" rev-parse HEAD)
+for x in 'merge merge --no-ff --no-commit' 'pick cherry-pick' 'revert revert --no-edit'; do
+  read -r n x <<< "$x"; g -C "$mine/$n" $x "$side" > /dev/null 2>&1 && fail "no conflict in $n"
+  git -C "$mine/$n" checkout -q --ours p1; git -C "$mine/$n" add p1; [[ -z $(git -C "$mine/$n" status --porcelain) ]] || fail "$n is not clean"
+done
+git -C "$mine/bisect" bisect start > /dev/null 2>&1; mkdir "$(gd seq)/sequencer"
+# git dirs that lead elsewhere: one moved out and symlinked back, one with a symlink in it
+x=$(gd admin); mv "$x" "$T/ext"; ln -s "$T/ext" "$x"; git -C "$R" rev-parse --absolute-git-dir > "$T/ext/commondir"; echo unique > "$T/ext/data.csv"
+ln -s "$other" "$(gd inner)/out"
+old "$mine" "$other"; chmod 000 "$mine/unread/out"; touch "$mine/recent/a"
+(cd "$mine/busy" && exec sleep 300) & busy=$!
+out=$(req prune); kill "$busy"; chmod 755 "$mine/unread/out" || fail "prune removed unread: $out"
+[[ ! -e $mine/free ]] || fail "prune kept a worktree whose only ignored files are a build and node_modules: $out"
+while IFS='|' read -r n why; do
+  [[ -d $mine/$n ]] || fail "prune removed $n: $out"
+  grep -q "/$n: .*$why" <<< "$out" || fail "$n not kept for '$why': $out"
+done <<'EOF2'
+hidden|hidden from git status
+locked|locked
+rebase|rebase-merge
+merge|MERGE_HEAD
+pick|CHERRY_PICK_HEAD
+revert|REVERT_HEAD
+bisect|BISECT_LOG
+seq|sequencer
+admin|its git dir has symlinks
+inner|its git dir has symlinks
+recent|last hour
+busy|one of your processes uses it
+env|ignored .env.local
+md|ignored plan.md
+note|ignored out/notes.txt
+report|ignored out/Report.html
+repo|ignored out/r/
+unread|not all readable
+café|unusual characters
+copy|not a linked worktree
+clone|not a linked worktree
+plain|not a linked worktree
+link|not a linked worktree
+broken|git can't read it
+EOF2
+[[ -d $other/linked && -f $T/ext/data.csv ]] || fail "prune followed a symlink out of director/worktrees"
+
+# a check that fails, even after partial output, keeps the worktree; a failed process listing stops the prune
+rm -rf "${mine:?}"; git -C "$R" worktree prune; mkdir "$mine"; add "$mine/free"; add "$mine/part"
+(cd "$mine/part" && echo 2 > p1 && echo 2 > p2 && g add . && g commit -qm part); echo 2 > "$R/p1"; g -C "$R" commit -qam "p1 only"
+git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin; old "$mine"
+mkdir "$T/shim"; real=$(command -v git)
+cat > "$T/shim/git" <<EOF2
+#!/bin/bash
+[[ " \$* " == *" \$FAULT "* ]] || exec "$real" "\$@"
+case \$FAULT in --name-only) printf 'p1\\0' ;; 'branch -r'|rev-parse|'worktree list'|symbolic-ref|merge-base|rev-list|patch-id|*^*) "$real" "\$@" ;; esac
+exit 2
+EOF2
+chmod +x "$T/shim/git"
+for x in rev-parse 'worktree list' status 'ls-files -v' 'branch -r' 'ls-files -o' 'worktree remove'; do
+  out=$(FAULT=$x PATH="$T/shim:$PATH" req prune 2>&1) || fail "prune stopped when git $x failed: $out"
+  [[ -d $mine/free && -d $mine/part ]] || fail "prune removed a worktree when git $x failed: $out"
+done
+for x in 'lsof -nP -Fpn; exit 1' 'echo "lsof: WARNING: partial" >&2; lsof -nP -Fpn' 'echo p1' 'exit 0'; do
+  printf '#!/bin/bash\nPATH=%q\n%s\n' "$PATH" "$x" > "$T/shim/lsof"; chmod +x "$T/shim/lsof"
+  out=$(FAULT=none PATH="$T/shim:$PATH" req prune 2>&1) && fail "prune went on after lsof: $x: $out"
+  grep -q 'nothing pruned' <<< "$out" && [[ -d $mine/free ]] || fail "lsof: $x: $out"
+done; rm "$T/shim/lsof"
+mv "$mine" "$T/moved"; ln -s "$T/moved" "$mine"; out=$(req prune); [[ -d $T/moved/free ]] && grep -q 'behind a symlink' <<< "$out" || fail "prune went through a symlink: $out"
+rm "$mine"; mv "$T/moved" "$mine"; out=$(FAULT=--name-only PATH="$T/shim:$PATH" req prune)
+[[ ! -d $mine/free && -d $mine/part ]] || fail "only the pushed worktree can go when the list of changed files is cut short: $out"
+
+# landed as one commit whose file changed again later: the history decides, and only if every step of reading it works
+add "$mine/landed"; (cd "$mine/landed" && echo 3 > p3 && g add p3 && g commit -qm p3)
+echo 3 > "$R/p3"; g -C "$R" add p3; g -C "$R" commit -qm "squash p3"; c=$(git -C "$R" rev-parse HEAD); echo 4 > "$R/p3"; g -C "$R" commit -qam "later p3"
+git -C "$R" push -q "$R-origin.git" HEAD:main; git -C "$R" fetch -q origin; old "$mine"
+for x in symbolic-ref merge-base 'diff --quiet' rev-list "$c^ $c" patch-id; do
+  out=$(FAULT=$x PATH="$T/shim:$PATH" req prune 2>&1); [[ -d $mine/landed ]] || fail "prune removed a squash-merged worktree when git $x failed: $out"
+done
+out=$(req prune); [[ ! -d $mine/landed ]] || fail "worktree landed by an older commit kept: $out"
+
+# req scratch lists the largest first, for the whole Mac, and deletes nothing
+S=$T/tmp/claude-$(id -u); mkdir -p "$S/s/1/scratchpad" "$S/-slug/2/scratchpad"
+dd if=/dev/zero of="$S/s/1/scratchpad/f" bs=1024 count=2048 2>/dev/null; dd if=/dev/zero of="$S/-slug/2/scratchpad/f" bs=1024 count=20480 2>/dev/null
+old "$S/s"; before=$(find "$S"); out=$(CLAUDE_CODE_TMPDIR=$T/tmp req scratch)
+[[ $out == "largest scratchpads on this Mac, any project's: "*"/-slug/2/scratchpad 0.0 GB, last changed 0m ago; "*"/s/1/scratchpad 0.0 GB, last changed "*"d ago" && $out != *$'\n'* ]] || fail "scratch line: $out"
+[[ $(find "$S") == "$before" ]] || fail "req scratch changed something"
+[[ -z $(CLAUDE_CODE_TMPDIR=$T/none req scratch) ]] || fail "req scratch with no scratchpads"
 
 # link: the fixed path points at these scripts, and a real folder there is left alone
 B=$T/share/bin
