@@ -37,8 +37,9 @@ req asks [--mine]                 open asks of open requests: id, since (UTC), t
 req rework ID WORKER WHY          record a round of rework: a failed verify, a user correction, a reopen
 req stats                         closed requests without rework, and rework rounds by role
 req prune                         remove worktrees in director/worktrees/ (any repo's) and this repo's agent-* ones that are clean, pushed or
-                                  squash-merged and untouched for an hour; in director/worktrees/ also unlocked, unused by any process and
-                                  with no ignored .env*, note or report outside node_modules. What it can't check stays
+                                  squash-merged and untouched for an hour; in director/worktrees/ also unlocked, unused by your own
+                                  processes (it can't see those of root, as with sudo, or of other users) and with no ignored .env*,
+                                  note or report outside node_modules. What it can't check stays
 req scratch                       the three largest scratchpads on this Mac, any project's, with size and last change. Deletes nothing; takes a minute
 req open                          one line per open request: mine, other:<session> or unowned (made before owners);
                                   the owner's state: live (its process is running a turn), idle <age> (its process waits),
@@ -589,12 +590,13 @@ prune_repo() {
   return 0
 }
 
-# why folder $1 of director/worktrees must stay; nothing when it can go. $2: what lsof says is open. A check that fails is
+# why folder $1 of director/worktrees must stay; nothing when it can go. $2: what lsof says this user's processes have open;
+# those of root (sudo) and other users are not looked at. A check that fails is
 # a reason to stay, and so is a warning, which is why stderr is read too.
 wt_keep() {
   local wt=$1 adm common top list out f
   local -x LC_ALL=C GIT_OPTIONAL_LOCKS=0
-  # lsof writes other characters as escapes, so a process in there would be missed
+  # lsof writes other characters as escapes, so a process of the user's in there would be missed
   [[ $wt != *[!\ -~]* && $wt != *\\* ]] || { echo "unusual characters in its path"; return; }
   { adm=$(git -C "$wt" rev-parse --absolute-git-dir) && common=$(git -C "$wt" rev-parse --git-common-dir) && top=$(git -C "$wt" rev-parse --show-toplevel) \
     && list=$(git -C "$wt" worktree list --porcelain); } 2>/dev/null || { echo "git can't read it"; return; }
@@ -615,7 +617,7 @@ wt_keep() {
   [[ -z $out ]] || { echo "ignored ${out%%$'\n'*}"; return; }
   out=$(find "$wt" -mmin -60 -print -quit 2>&1) && [[ -z $out ]] || { echo "changed in the last hour, or not all readable"; return; }
   f=0; grep -qiF -- "$wt/" <<< "$2" || f=$?
-  [[ $f == 1 ]] || echo "a process uses it"
+  [[ $f == 1 ]] || echo "one of your processes uses it"
 }
 
 # Remove worktrees that can go without losing work: this repo's .claude/worktrees/agent-*, and those of any repo in
@@ -625,7 +627,7 @@ cmd_prune() {
   if [[ -n $(ls -A "$dir" 2>/dev/null) ]]; then
     dir=$(cd "$dir" && pwd -P)
     open=$(lsof -nP -u "$(id -u)" -Fpn 2>&1) && [[ $'\n'$open == *$'\n'"p$$"$'\n'* && $open != *lsof:* ]] \
-      || die "lsof can't list what processes have open; nothing pruned"
+      || die "lsof can't list what your processes have open; nothing pruned"
     open=$(sed 's/$/\//' <<< "$open")
   fi
   if in_git; then prune_repo "$ROOT" '*/.claude/worktrees/agent-*'; fi

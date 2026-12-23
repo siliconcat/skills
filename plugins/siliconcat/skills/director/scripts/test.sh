@@ -529,7 +529,7 @@ seq|sequencer
 admin|its git dir has symlinks
 inner|its git dir has symlinks
 recent|last hour
-busy|a process uses it
+busy|one of your processes uses it
 env|ignored .env.local
 md|ignored plan.md
 note|ignored out/notes.txt
