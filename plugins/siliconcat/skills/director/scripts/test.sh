@@ -3,11 +3,24 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 unset CLAUDE_CODE_SESSION_ID HC_TERMINAL_ID HERDR_ENV HERDR_PANE_ID  # the suite may itself run in a Herdr terminal
+fail() { echo "FAIL: $*"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "${T:?}"' EXIT
+# Root reads a chmod 000 folder, so "not all readable" would never happen: as root, run again without the capabilities that allow it.
+mkdir -m 000 "$T/shut"
+if ls "$T/shut" > /dev/null 2>&1; then
+  dac=-dac_override,-dac_read_search
+  [[ -z ${DIRECTOR_TEST_NO_DAC:-} ]] && command -v setpriv > /dev/null || fail "this user can read a chmod 000 folder and setpriv can't change that: run the suite as a normal user"
+  rm -rf "${T:?}"; DIRECTOR_TEST_NO_DAC=1 exec setpriv --bounding-set="$dac" --inh-caps="$dac" "$BASH" "$HERE/test.sh"
+fi
+rmdir "$T/shut"
+# hc-worker needs uuidgen, which macOS has and a minimal Linux may not: a stand-in for the suite only
+if ! command -v uuidgen > /dev/null; then
+  echo "note: no uuidgen here, using a stand-in; hc-worker itself needs a real one" >&2
+  uuidgen() { cat /proc/sys/kernel/random/uuid; }; export -f uuidgen
+fi
 export CLAUDE_CONFIG_DIR=$T/claude  # owner states read session transcripts from here, not the user's
 cd "$T"; git init -q .
 req() { "$HERE/req" "$@"; }
-fail() { echo "FAIL: $*"; exit 1; }
 has() { grep -qF -- "$2" "$1" || fail "$1 lacks: $2"; }
 
 mkdir -p .claude/agents
