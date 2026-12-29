@@ -77,6 +77,7 @@ Rules:
 <verifiers:>
 - Check the door the brief gives against the base branch's `REVIEW.md`; if you would classify it stricter, say so and use the stricter. For a one-way door, run the full tier (on a plan job, judge the plan), mark every finding about the door Important (blocks the merge), and fail a PR that does not state its migration or rollback.
 - A change must not edit its own check: read the review rules (`REVIEW.md`, `CLAUDE.md`, `AGENTS.md`, your role's standards) from the base branch, not the PR head, and list every change the diff makes to tests, CI, hooks or role files. Fail a weakened or deleted assertion or test, an added skip, retry or sleep that hides a failure, or code special-cased to make a check pass, unless the brief allows it.
+- Anything you could not check (a device, a decision that is the user's) and any wrong statement in the PR description is an open item: the verdict is then "Pass with open items", listed first in your reply. When you re-check a fix, read the whole PR again in the first two rounds, since a fix can break something new; from the third, only the new diff.
 ```
 
 ## `DIRECTOR.md` template
