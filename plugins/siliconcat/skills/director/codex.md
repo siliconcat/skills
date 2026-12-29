@@ -23,6 +23,7 @@ What a Codex role cannot carry, and what stands in for it:
 - **No `maxTurns`.** The three-identical-failures rule in the template is the only stop; watch long runs in your status lines.
 - **No `isolation: worktree`.** Every role that touches git makes its own worktree in `director/worktrees/`, as the template's builder and verifier rules say.
 - **No `models:` check.** Only `hc-worker` enforces that line, and it starts Claude Code workers from `.claude/agents/`; this skill has no launcher for Codex workers. In Codex, pin `model` in the TOML of the roles that judge and never spawn them on a cheaper one. A project's own launcher that starts Codex workers from `.claude/agents/` role files must check the line itself (`gpt-*` in it is for those).
+- **No `/code-review` or `/security-review`.** For the fresh review, run `codex exec review --base <base branch>` from a detached worktree on the PR head. Codex does not read `REVIEW.md` by itself: when the repo has one, give a prompt instead of `--base` that names the base branch and includes the base branch's `REVIEW.md`. The security review is a job for the auditor role. A Claude Code director may run the review with Codex too, which gives it a second model.
 - **No per-role hooks.** The report check goes in the project's `.codex/hooks.json` (below).
 
 ## Workers
